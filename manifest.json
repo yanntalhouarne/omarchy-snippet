@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.yanntalhouarne.omarchy-snippet",
+  "name": "Snippet",
+  "version": "1.0.0",
+  "author": "Yann Talhouarne",
+  "license": "MIT",
+  "description": "Windows-style screenshot snipping tool with instant preview and right-click copy or save",
+  "homepage": "https://github.com/yanntalhouarne/omarchy-snippet",
+  "repository": "https://github.com/yanntalhouarne/omarchy-snippet",
+  "kinds": [
+    "bar-widget",
+    "overlay"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml",
+    "overlay": "SnippetOverlay.qml"
+  },
+  "barWidget": {
+    "displayName": "Snippet",
+    "description": "Capture a screen region and right-click to copy or save",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "settings": {
+    "defaults": {
+      "saveDir": "",
+      "closeAfterCopy": false,
+      "closeAfterSave": false,
+      "includeCursor": false,
+      "notifyOnAction": true
+    },
+    "schema": [
+      {
+        "key": "saveDir",
+        "type": "string",
+        "label": "Save directory",
+        "description": "Optional directory where saved snippets are written. Leave empty to use OMARCHY_SCREENSHOT_DIR or your Screenshots folder.",
+        "defaultValue": ""
+      },
+      {
+        "key": "closeAfterCopy",
+        "type": "boolean",
+        "label": "Close after copy",
+        "description": "Automatically close the snippet preview right after copying to the clipboard.",
+        "defaultValue": false
+      },
+      {
+        "key": "closeAfterSave",
+        "type": "boolean",
+        "label": "Close after save",
+        "description": "Automatically close the snippet preview right after saving to disk.",
+        "defaultValue": false
+      },
+      {
+        "key": "includeCursor",
+        "type": "boolean",
+        "label": "Include cursor",
+        "description": "Show the mouse cursor in captured screenshots.",
+        "defaultValue": false
+      },
+      {
+        "key": "notifyOnAction",
+        "type": "boolean",
+        "label": "Desktop notifications",
+        "description": "Send a transient notification after copying or saving a snippet.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

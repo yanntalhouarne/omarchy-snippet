@@ -1,0 +1,374 @@
+.pragma library
+
+var MAX_DELAY_SECONDS = 30
+var MIN_SELECTION_PX = 4
+var MAX_FILENAME_LENGTH = 180
+var MAX_PATH_LENGTH = 1024
+var MAX_DISPLAY_LENGTH = 240
+var MAX_OUTPUT_NAME_LENGTH = 128
+
+// Neutralize markup-shaped input before passing dynamic text to any shared
+// Omarchy tooltip or notification sink whose internal Text format we cannot
+// force to Text.PlainText.
+function neutralizeMarkup(value, maxLength) {
+  var limit = (typeof maxLength === "number" && maxLength > 0) ? Math.floor(maxLength) : MAX_DISPLAY_LENGTH
+  var text = String(value === undefined || value === null ? "" : value)
+  text = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+  text = text.replace(/[\r\n\t]+/g, " ")
+  text = text.replace(/&/g, "&amp;")
+  text = text.replace(/</g, "&lt;")
+  text = text.replace(/>/g, "&gt;")
+  text = text.trim()
+  if (text.length > limit) {
+    text = text.slice(0, Math.max(1, limit - 1)) + "…"
+  }
+  return text
+}
+
+// Strip control characters and clamp length for Text.PlainText display sinks.
+function sanitizePlainText(value, maxLength) {
+  var limit = (typeof maxLength === "number" && maxLength > 0) ? Math.floor(maxLength) : MAX_DISPLAY_LENGTH
+  var text = String(value === undefined || value === null ? "" : value)
+  text = text.replace(/[\x00-\x1f\x7f]/g, "")
+  text = text.trim()
+  if (text.length > limit) {
+    text = text.slice(0, Math.max(1, limit - 1)) + "…"
+  }
+  return text
+}
+
+// Validate a Wayland/Hyprland monitor output name (e.g. eDP-1, DP-2, HDMI-A-1).
+function sanitizeOutputName(value) {
+  var text = String(value === undefined || value === null ? "" : value).trim()
+  if (!text || text.length > MAX_OUTPUT_NAME_LENGTH) return ""
+  if (!/^[A-Za-z0-9._:-]+$/.test(text)) return ""
+  if (text.charAt(0) === "-") return ""
+  return text
+}
+
+// Safely parse and bound an incoming summon JSON payload.
+function parsePayload(rawJson) {
+  var parsed = null
+  if (rawJson && typeof rawJson === "object") {
+    parsed = rawJson
+  } else {
+    var raw = String(rawJson === undefined || rawJson === null ? "" : rawJson)
+    if (raw.length > 0 && raw.length <= 8192) {
+      try {
+        var decoded = JSON.parse(raw)
+        if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+          parsed = decoded
+        }
+      } catch (e) {
+        parsed = null
+      }
+    }
+  }
+  if (!parsed) parsed = {}
+
+  var mode = parsed.mode === "fullscreen" ? "fullscreen" : "region"
+  var delayNum = Number(parsed.delay)
+  var delay = isFinite(delayNum) && delayNum > 0
+    ? Math.min(MAX_DELAY_SECONDS, Math.round(delayNum))
+    : 0
+  var screenName = sanitizeOutputName(parsed.screenName)
+  var saveDir = typeof parsed.saveDir === "string" ? parsed.saveDir : ""
+
+  return {
+    mode: mode,
+    delay: delay,
+    screenName: screenName,
+    saveDir: sanitizeDirectoryPath(saveDir, ""),
+    hasSaveDir: typeof parsed.saveDir === "string",
+    closeAfterCopy: parsed.closeAfterCopy === true,
+    hasCloseAfterCopy: typeof parsed.closeAfterCopy === "boolean",
+    closeAfterSave: parsed.closeAfterSave === true,
+    hasCloseAfterSave: typeof parsed.closeAfterSave === "boolean",
+    includeCursor: parsed.includeCursor === true,
+    hasIncludeCursor: typeof parsed.includeCursor === "boolean",
+    notifyOnAction: parsed.notifyOnAction !== false,
+    hasNotifyOnAction: typeof parsed.notifyOnAction === "boolean"
+  }
+}
+
+// Convert a local POSIX file path to a properly percent-encoded file:// URL.
+function toFileUrl(filePath) {
+  var raw = String(filePath === undefined || filePath === null ? "" : filePath)
+  if (!raw || raw.charAt(0) !== "/") return ""
+  var parts = raw.split("/")
+  var encoded = []
+  for (var i = 0; i < parts.length; i++) {
+    encoded.push(encodeURIComponent(parts[i]))
+  }
+  return "file://" + encoded.join("/")
+}
+
+function clamp(value, minValue, maxValue) {
+  var v = Number(value)
+  if (!isFinite(v)) return minValue
+  if (maxValue < minValue) return minValue
+  if (v < minValue) return minValue
+  if (v > maxValue) return maxValue
+  return v
+}
+
+// Normalize a drag between two points into a clamped positive rectangle.
+function normalizeRect(x1, y1, x2, y2, boundsW, boundsH) {
+  var bw = Math.max(0, Number(boundsW) || 0)
+  var bh = Math.max(0, Number(boundsH) || 0)
+  var cx1 = clamp(x1, 0, bw)
+  var cy1 = clamp(y1, 0, bh)
+  var cx2 = clamp(x2, 0, bw)
+  var cy2 = clamp(y2, 0, bh)
+  var left = Math.min(cx1, cx2)
+  var top = Math.min(cy1, cy2)
+  var right = Math.max(cx1, cx2)
+  var bottom = Math.max(cy1, cy2)
+  return {
+    x: left,
+    y: top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top)
+  }
+}
+
+function isUsableSelection(rect, minSize) {
+  var threshold = (typeof minSize === "number" && minSize > 0) ? minSize : MIN_SELECTION_PX
+  if (!rect) return false
+  return Number(rect.width) >= threshold && Number(rect.height) >= threshold
+}
+
+// Resize or translate an existing selection rectangle via an 8-point handle or "move".
+function adjustRect(startRect, handle, dx, dy, boundsW, boundsH, minSize) {
+  var bw = Math.max(1, Number(boundsW) || 1)
+  var bh = Math.max(1, Number(boundsH) || 1)
+  var floor = Math.min(bw, bh, (typeof minSize === "number" && minSize > 0) ? minSize : MIN_SELECTION_PX)
+  var sx = Number(startRect && startRect.x) || 0
+  var sy = Number(startRect && startRect.y) || 0
+  var sw = clamp(Number(startRect && startRect.width) || floor, floor, bw)
+  var sh = clamp(Number(startRect && startRect.height) || floor, floor, bh)
+  var deltaX = Number(dx) || 0
+  var deltaY = Number(dy) || 0
+
+  if (handle === "move") {
+    return {
+      x: clamp(sx + deltaX, 0, bw - sw),
+      y: clamp(sy + deltaY, 0, bh - sh),
+      width: sw,
+      height: sh
+    }
+  }
+
+  var left = sx
+  var top = sy
+  var right = sx + sw
+  var bottom = sy + sh
+
+  if (handle.indexOf("w") !== -1) {
+    left = clamp(sx + deltaX, 0, right - floor)
+  }
+  if (handle.indexOf("e") !== -1) {
+    right = clamp(sx + sw + deltaX, left + floor, bw)
+  }
+  if (handle.indexOf("n") !== -1) {
+    top = clamp(sy + deltaY, 0, bottom - floor)
+  }
+  if (handle.indexOf("s") !== -1) {
+    bottom = clamp(sy + sh + deltaY, top + floor, bh)
+  }
+
+  return {
+    x: left,
+    y: top,
+    width: Math.max(floor, right - left),
+    height: Math.max(floor, bottom - top)
+  }
+}
+
+// Map a logical overlay selection rectangle to exact native image pixel bounds.
+function logicalToPixelRect(rect, logicalW, logicalH, pixelW, pixelH) {
+  var lw = Number(logicalW) || 0
+  var lh = Number(logicalH) || 0
+  var pw = Math.max(0, Math.round(Number(pixelW) || 0))
+  var ph = Math.max(0, Math.round(Number(pixelH) || 0))
+  if (lw <= 0 || lh <= 0 || pw <= 0 || ph <= 0 || !rect) {
+    return { x: 0, y: 0, width: 0, height: 0 }
+  }
+  var scaleX = pw / lw
+  var scaleY = ph / lh
+  var rx = clamp(rect.x, 0, lw)
+  var ry = clamp(rect.y, 0, lh)
+  var rr = clamp(rect.x + rect.width, 0, lw)
+  var rb = clamp(rect.y + rect.height, 0, lh)
+
+  var x = Math.max(0, Math.min(pw - 1, Math.round(rx * scaleX)))
+  var y = Math.max(0, Math.min(ph - 1, Math.round(ry * scaleY)))
+  var right = Math.max(x + 1, Math.min(pw, Math.round(rr * scaleX)))
+  var bottom = Math.max(y + 1, Math.min(ph, Math.round(rb * scaleY)))
+
+  return {
+    x: x,
+    y: y,
+    width: right - x,
+    height: bottom - y
+  }
+}
+
+// Build a strict ImageMagick crop geometry string (<W>x<H>+<X>+<Y>).
+function magickCropGeometry(pixelRect) {
+  if (!pixelRect) return ""
+  var x = Math.round(Number(pixelRect.x) || 0)
+  var y = Math.round(Number(pixelRect.y) || 0)
+  var w = Math.round(Number(pixelRect.width) || 0)
+  var h = Math.round(Number(pixelRect.height) || 0)
+  if (x < 0 || y < 0 || w <= 0 || h <= 0) return ""
+  return String(w) + "x" + String(h) + "+" + String(x) + "+" + String(y)
+}
+
+function isFullImageCrop(pixelRect, pixelW, pixelH) {
+  if (!pixelRect) return false
+  return pixelRect.x === 0
+    && pixelRect.y === 0
+    && pixelRect.width === Math.round(Number(pixelW) || 0)
+    && pixelRect.height === Math.round(Number(pixelH) || 0)
+}
+
+// Clamp a context menu inside the viewport, flipping across the pointer if needed.
+function clampMenuPosition(clickX, clickY, menuW, menuH, viewW, viewH, margin) {
+  var pad = Math.max(0, Number(margin) || 8)
+  var mw = Math.max(0, Number(menuW) || 0)
+  var mh = Math.max(0, Number(menuH) || 0)
+  var vw = Math.max(0, Number(viewW) || 0)
+  var vh = Math.max(0, Number(viewH) || 0)
+  var x = Number(clickX) || 0
+  var y = Number(clickY) || 0
+
+  if (x + mw + pad > vw) {
+    x = x - mw
+  }
+  if (y + mh + pad > vh) {
+    y = y - mh
+  }
+
+  return {
+    x: Math.round(clamp(x, pad, Math.max(pad, vw - mw - pad))),
+    y: Math.round(clamp(y, pad, Math.max(pad, vh - mh - pad)))
+  }
+}
+
+// Compute comfortable preview card size around an image of (pixelW x pixelH).
+function computePreviewCardSize(pixelW, pixelH, viewW, viewH, chromeW, chromeH, minW, minH) {
+  var vw = Math.max(240, Number(viewW) || 1280)
+  var vh = Math.max(200, Number(viewH) || 800)
+  var cw = Math.max(0, Number(chromeW) || 0)
+  var ch = Math.max(0, Number(chromeH) || 0)
+  var maxCardW = Math.max(240, Math.round(vw * 0.86))
+  var maxCardH = Math.max(200, Math.round(vh * 0.84))
+  var floorW = Math.min(maxCardW, Math.max(240, Number(minW) || 480))
+  var floorH = Math.min(maxCardH, Math.max(180, Number(minH) || 260))
+
+  var maxImgW = Math.max(120, maxCardW - cw)
+  var maxImgH = Math.max(100, maxCardH - ch)
+
+  var iw = Math.max(1, Number(pixelW) || 1)
+  var ih = Math.max(1, Number(pixelH) || 1)
+
+  // Scale down large screenshots smoothly, and gently cap logical display size
+  // so 1x screenshots appear natural while huge HiDPI shots fit comfortably.
+  var fitScale = Math.min(1, maxImgW / iw, maxImgH / ih)
+  var displayW = Math.round(iw * fitScale)
+  var displayH = Math.round(ih * fitScale)
+
+  return {
+    width: Math.round(clamp(displayW + cw, floorW, maxCardW)),
+    height: Math.round(clamp(displayH + ch, floorH, maxCardH))
+  }
+}
+
+function pad2(n) {
+  var v = Math.floor(Math.max(0, Number(n) || 0))
+  return v < 10 ? "0" + String(v) : String(v)
+}
+
+function defaultFilename(date) {
+  var d = date instanceof Date ? date : new Date()
+  return "snippet-"
+    + d.getFullYear() + "-"
+    + pad2(d.getMonth() + 1) + "-"
+    + pad2(d.getDate()) + "_"
+    + pad2(d.getHours()) + "-"
+    + pad2(d.getMinutes()) + "-"
+    + pad2(d.getSeconds())
+    + ".png"
+}
+
+// Validate a basename entered in the Save As input. Returns "" if invalid.
+function sanitizeFilename(input) {
+  var raw = String(input === undefined || input === null ? "" : input)
+  if (/[\x00-\x1f\x7f]/.test(raw)) return ""
+  var name = raw.trim()
+  if (!name) return ""
+  if (name.indexOf("/") !== -1 || name.indexOf("\\") !== -1) return ""
+  if (name === "." || name === ".." || name.indexOf("..") !== -1) return ""
+  if (name.charAt(0) === ".") return ""
+  if (!/\.png$/i.test(name)) {
+    name = name + ".png"
+  }
+  if (name.length > MAX_FILENAME_LENGTH) return ""
+  if (name.toLowerCase() === ".png") return ""
+  return name
+}
+
+// Expand leading "~" and validate an absolute POSIX directory path.
+function sanitizeDirectoryPath(input, homeDir) {
+  var raw = String(input === undefined || input === null ? "" : input)
+  if (/[\x00-\x1f\x7f]/.test(raw)) return ""
+  var dir = raw.trim()
+  if (!dir) return ""
+  var home = String(homeDir === undefined || homeDir === null ? "" : homeDir).replace(/\/+$/, "")
+  if (dir === "~") {
+    dir = home
+  } else if (dir.indexOf("~/") === 0) {
+    if (!home) return ""
+    dir = home + dir.slice(1)
+  }
+  if (dir.charAt(0) !== "/") return ""
+  var segments = dir.split("/")
+  for (var i = 0; i < segments.length; i++) {
+    if (segments[i] === "..") return ""
+  }
+  dir = dir.replace(/\/{2,}/g, "/")
+  if (dir.length > 1) dir = dir.replace(/\/+$/, "")
+  if (dir.length > MAX_PATH_LENGTH) return ""
+  return dir
+}
+
+// Resolve screenshot save folder priority:
+// explicit setting > OMARCHY_SCREENSHOT_DIR > xdgPicturesDir/Screenshots > home/Pictures/Screenshots.
+function resolveDefaultSaveDir(configuredDir, envScreenshotDir, xdgPicturesDir, homeDir) {
+  var home = sanitizeDirectoryPath(homeDir, "")
+  var configured = sanitizeDirectoryPath(configuredDir, home)
+  if (configured) return configured
+  var envDir = sanitizeDirectoryPath(envScreenshotDir, home)
+  if (envDir) return envDir
+  var pics = sanitizeDirectoryPath(xdgPicturesDir, home)
+  if (pics) return pics + "/Screenshots"
+  if (home) return home + "/Pictures/Screenshots"
+  return ""
+}
+
+// Shorten a path with "~/" for compact plain-text status display.
+function displayPath(path, homeDir) {
+  var clean = sanitizePlainText(path, MAX_PATH_LENGTH)
+  var home = String(homeDir === undefined || homeDir === null ? "" : homeDir).replace(/\/+$/, "")
+  if (home && clean === home) return "~"
+  if (home && clean.indexOf(home + "/") === 0) return "~" + clean.slice(home.length)
+  return clean
+}
+
+function basename(path) {
+  var clean = String(path === undefined || path === null ? "" : path).replace(/\/+$/, "")
+  if (!clean) return ""
+  var idx = clean.lastIndexOf("/")
+  return idx === -1 ? clean : clean.slice(idx + 1)
+}
