@@ -266,8 +266,53 @@ test("extractEntrySettings and mergeInlineSettings read/update flat bar entries 
   assert.equal(Object.prototype.hasOwnProperty.call(merged, "id"), false)
 })
 
+test("sanitizeHexColor and clampBrushSize validate colors and bounds safely", () => {
+  assert.equal(M.sanitizeHexColor("#EF4444"), "#ef4444")
+  assert.equal(M.sanitizeHexColor("06B6D4"), "#06b6d4")
+  assert.equal(M.sanitizeHexColor("#f0a"), "#ff00aa")
+  assert.equal(M.sanitizeHexColor("red; rm -rf /"), "#ef4444")
+  assert.equal(M.sanitizeHexColor("url(evil)", "#22c55e"), "#22c55e")
+  assert.equal(M.isValidHexColorInput("#abc"), true)
+  assert.equal(M.isValidHexColorInput("123456"), true)
+  assert.equal(M.isValidHexColorInput("#12345"), false)
+  assert.equal(M.isValidHexColorInput("not-a-color"), false)
+  assert.equal(M.clampBrushSize(0), 1)
+  assert.equal(M.clampBrushSize(99), 32)
+  assert.equal(M.clampBrushSize(7.6), 8)
+  assert.equal(M.clampBrushSize("bad"), 4)
+})
+
+test("paintedToImagePoint maps canvas coordinates to native capture pixels", () => {
+  const pt = plain(M.paintedToImagePoint(250, 100, 500, 400, 200, 100, 1000, 800))
+  assert.deepEqual(pt, { x: 700, y: 300 })
+  const clamped = plain(M.paintedToImagePoint(-50, 999, 500, 400, 200, 100, 1000, 800))
+  assert.deepEqual(clamped, { x: 200, y: 900 })
+  assert.equal(M.shouldAppendPoint({ x: 10, y: 10 }, { x: 10.5, y: 10.5 }, 1.5), false)
+  assert.equal(M.shouldAppendPoint({ x: 10, y: 10 }, { x: 13, y: 10 }, 1.5), true)
+})
+
+test("buildMagickMvg emits safe numeric MVG for dots, straight lines, smooth paths, and skips out-of-crop strokes", () => {
+  assert.equal(M.buildMagickMvg([], 0, 0, 500, 400), "")
+  const mvg = M.buildMagickMvg([
+    { color: "#ef4444", width: 6, points: [{ x: 110, y: 60 }] },
+    { color: "#22c55e", width: 4, straight: true, points: [{ x: 100, y: 50 }, { x: 150, y: 80 }, { x: 200, y: 150 }] },
+    { color: "#3b82f6", width: 8, points: [{ x: 120, y: 60 }, { x: 140, y: 90 }, { x: 180, y: 70 }] },
+    // Outside crop bounds — must be culled
+    { color: "#facc15", width: 4, points: [{ x: 5000, y: 5000 }] },
+    // Injection attempt in color — must be sanitized to fallback hex or dropped
+    { color: "'; image Over 0,0 0,0 '/etc/passwd", width: 5, points: [{ x: 130, y: 80 }] }
+  ], 100, 50, 400, 300)
+
+  assert.equal(mvg.includes("circle 10,10 13,10"), true)
+  assert.equal(mvg.includes("path 'M 0,0 L 100,100'"), true)
+  assert.equal(mvg.includes("path 'M 20,10 Q 40,40 60,30 L 80,20'"), true)
+  assert.equal(mvg.includes("#facc15"), false)
+  assert.equal(mvg.includes("/etc/passwd"), false)
+  assert.equal(mvg.includes("image Over"), false)
+})
+
 test("UI safety audit: QML files never use raw Text {} without Text.PlainText and neutralize tooltip/notification sinks", () => {
-  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml", "PlainText.qml"]
+  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml", "AnnotationBar.qml", "PlainText.qml"]
   for (const file of qmlFiles) {
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8")
     if (file !== "PlainText.qml") {
@@ -293,7 +338,7 @@ test("UI safety audit: QML files never use raw Text {} without Text.PlainText an
 
 test("i18n audit: every strings.t / strings.tn key exists in i18n/en.json", () => {
   const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, "i18n/en.json"), "utf8"))
-  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml"]
+  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml", "AnnotationBar.qml"]
   for (const file of qmlFiles) {
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8")
     for (const match of content.matchAll(/strings\.tn?\(\s*"([^"]+)"/g)) {

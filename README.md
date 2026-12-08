@@ -9,7 +9,8 @@ A Windows Snipping Tool–style screenshot plugin for `omarchy-shell`. Click the
 - **Bar widget** placed in the `right` section by default (supports horizontal, vertical, and transparent bars).
 - **Right-click bar menu with live options** — switch capture modes (**Region**, **Fullscreen**, **Delay 3s**, **Delay 5s**), toggle preferences without editing JSON, and pick your default save folder graphically.
 - **Instant frozen-screen region selection** with subtle crosshair alignment guides and HiDPI-accurate native pixel cropping.
-- **Classic preview card** with top toolbar (`New`, `Crop`, `Copy`, `Save`, `Save as`, `Close`) and a **right-click context menu** directly on the image.
+- **Classic preview card** with top toolbar (`New`, `Crop`, `Draw`, `Copy`, `Save`, `Save as`, `Close`) and a **right-click context menu** directly on the image.
+- **Quick drawing & markup (`D`)** — draw smooth anti-aliased freehand strokes (or hold `Shift` for straight lines) with 8 high-contrast color swatches plus a custom `#RRGGBB` hex input, 4 thickness presets plus a `1–32 px` slider (`[` / `]`), live scaled brush cursor ring, **Undo** / **Redo** (even recovers **Clear**), and lossless native-resolution PNG export. Drawings stay anchored to the exact screenshot pixels if you adjust the crop.
 - **Adjust crop (`R`)** on the same frozen screenshot with 8 resize handles, drag-to-move, and arrow-key pixel nudging (`Shift+Arrow` for 10 px), plus right-click Copy/Save straight from the selection box.
 - **Native graphical folder browser** — click **Browse** in **Save as…**, click the folder path in the bottom-right status bar, or click **Save folder** in the bar menu to navigate folders with quick-place chips (`Screenshots`, `Pictures`, `Downloads`, `Documents`, `Home`), clickable breadcrumbs, hidden-folder toggle, and inline **New folder** creation.
 - **Safe Save As** — validates PNG filenames and paths, warns before overwriting an existing file with an explicit **Replace** button, and lets you mark any chosen folder as the new default with one toggle.
@@ -21,22 +22,21 @@ A Windows Snipping Tool–style screenshot plugin for `omarchy-shell`. Click the
 All dependencies are included in a standard Omarchy installation (`omarchy-base.packages`):
 
 - `grim` — screen capture
-- `imagemagick` (`magick`) — lossless native-resolution PNG cropping
+- `imagemagick` (`magick`) — lossless native-resolution PNG cropping and drawing export
 - `wl-clipboard` (`wl-copy`) — copying PNG images to the Wayland clipboard
 - `xdg-user-dir` *(optional)* — resolves your XDG `Pictures`, `Downloads`, `Documents`, and `Desktop` quick-place folders
 
 ## Installation
 
-Install directly from Git with the Omarchy CLI:
+Install directly from the Omarchy Plugin Marketplace or with the Omarchy CLI:
 
 ```bash
 omarchy plugin add https://github.com/yanntalhouarne/omarchy-snippet.git --enable --section right
 ```
 
-Or validate and install from a local clone (copy without symlinks):
+Or install from a local copy (without symlinks):
 
 ```bash
-git clone https://github.com/yanntalhouarne/omarchy-snippet.git
 omarchy plugin validate ./omarchy-snippet
 cp -r ./omarchy-snippet ~/.config/omarchy/plugins/io.github.yanntalhouarne.omarchy-snippet
 omarchy-shell shell rescanPlugins
@@ -61,6 +61,10 @@ omarchy plugin enable io.github.yanntalhouarne.omarchy-snippet --section right
 | `Ctrl+C` | Copy snippet PNG to clipboard |
 | `Ctrl+S` | Quick save to your default save folder |
 | `Ctrl+Shift+S` | Open inline Save as… drawer with folder browser |
+| `D` | Toggle **Draw** mode (left-drag to draw, hold `Shift` for straight lines) |
+| `[` / `]` | Decrease / increase brush thickness while drawing |
+| `Ctrl+Z` | Undo last stroke (or restore after Clear) |
+| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo stroke |
 | `R` | Adjust crop handles on the current frozen screenshot |
 | `Arrow` / `Shift+Arrow` | Nudge selection by 1 px / 10 px while adjusting crop |
 | `N` | Take a new region snip |

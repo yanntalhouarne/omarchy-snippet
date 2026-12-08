@@ -6,6 +6,24 @@ var MAX_FILENAME_LENGTH = 180
 var MAX_PATH_LENGTH = 1024
 var MAX_DISPLAY_LENGTH = 240
 var MAX_OUTPUT_NAME_LENGTH = 128
+var MAX_STROKES = 500
+var MAX_TOTAL_POINTS = 50000
+var MIN_BRUSH_SIZE = 1
+var MAX_BRUSH_SIZE = 32
+var DEFAULT_BRUSH_COLOR = "#ef4444"
+var DEFAULT_BRUSH_SIZE = 4
+var MIN_POINT_DISTANCE = 1.5
+var DRAW_SWATCHES = [
+  "#ef4444",
+  "#f97316",
+  "#facc15",
+  "#22c55e",
+  "#06b6d4",
+  "#3b82f6",
+  "#f8fafc",
+  "#111827"
+]
+var DRAW_SIZE_PRESETS = [2, 4, 8, 16]
 
 // Neutralize markup-shaped input before passing dynamic text to any shared
 // Omarchy tooltip or notification sink whose internal Text format we cannot
@@ -519,4 +537,181 @@ function mergeInlineSettings(existing, patch) {
     }
   }
   return next
+}
+
+// ------------------------------------------------------------------ annotations
+
+function sanitizeHexColor(value, fallback) {
+  var fb = (typeof fallback === "string" && /^#[0-9A-Fa-f]{6}$/.test(fallback))
+    ? fallback.toLowerCase()
+    : DEFAULT_BRUSH_COLOR
+  var raw = String(value === undefined || value === null ? "" : value).trim()
+  if (/^[0-9A-Fa-f]{6}$/.test(raw)) raw = "#" + raw
+  if (/^#([0-9A-Fa-f]{3})$/.test(raw)) {
+    var s = raw.slice(1)
+    return ("#" + s.charAt(0) + s.charAt(0) + s.charAt(1) + s.charAt(1) + s.charAt(2) + s.charAt(2)).toLowerCase()
+  }
+  if (/^#[0-9A-Fa-f]{6}$/.test(raw)) return raw.toLowerCase()
+  return fb
+}
+
+function isValidHexColorInput(value) {
+  var raw = String(value === undefined || value === null ? "" : value).trim()
+  return /^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/.test(raw)
+}
+
+function clampBrushSize(value) {
+  var n = Number(value)
+  if (!isFinite(n)) return DEFAULT_BRUSH_SIZE
+  return Math.round(clamp(n, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE))
+}
+
+function formatCoord(value) {
+  var n = clamp(value, -10000, 30000)
+  return String(Math.round(n * 10) / 10)
+}
+
+// Map a logical point inside the painted preview image rect to full capture-image
+// native pixel coordinates so drawings stay anchored if the user re-crops.
+function paintedToImagePoint(localX, localY, paintedW, paintedH, cropX, cropY, cropW, cropH) {
+  var pw = Number(paintedW) || 0
+  var ph = Number(paintedH) || 0
+  var cw = Number(cropW) || 0
+  var ch = Number(cropH) || 0
+  if (pw <= 0 || ph <= 0 || cw <= 0 || ch <= 0) return { x: 0, y: 0 }
+  var u = clamp(localX, 0, pw) / pw
+  var v = clamp(localY, 0, ph) / ph
+  return {
+    x: (Number(cropX) || 0) + u * cw,
+    y: (Number(cropY) || 0) + v * ch
+  }
+}
+
+// Decide whether a new point is far enough from the previous point to keep
+// freehand paths smooth without storing redundant sub-pixel samples.
+function shouldAppendPoint(prevPoint, nextPoint, minDist) {
+  if (!prevPoint) return true
+  if (!nextPoint) return false
+  var floor = (typeof minDist === "number" && minDist > 0) ? minDist : MIN_POINT_DISTANCE
+  var dx = (Number(nextPoint.x) || 0) - (Number(prevPoint.x) || 0)
+  var dy = (Number(nextPoint.y) || 0) - (Number(prevPoint.y) || 0)
+  return (dx * dx + dy * dy) >= (floor * floor)
+}
+
+function countStrokePoints(strokes) {
+  if (!Array.isArray(strokes)) return 0
+  var total = 0
+  for (var i = 0; i < strokes.length; i++) {
+    var st = strokes[i]
+    if (st && Array.isArray(st.points)) total += st.points.length
+  }
+  return total
+}
+
+function cloneStrokes(strokes) {
+  if (!Array.isArray(strokes)) return []
+  var out = []
+  for (var i = 0; i < strokes.length; i++) {
+    var st = strokes[i]
+    if (!st || !Array.isArray(st.points) || st.points.length === 0) continue
+    var pts = []
+    for (var j = 0; j < st.points.length; j++) {
+      pts.push({ x: Number(st.points[j].x) || 0, y: Number(st.points[j].y) || 0 })
+    }
+    out.push({
+      color: sanitizeHexColor(st.color, DEFAULT_BRUSH_COLOR),
+      width: clamp(Number(st.width) || DEFAULT_BRUSH_SIZE, 0.5, 256),
+      straight: st.straight === true,
+      points: pts
+    })
+  }
+  return out
+}
+
+// Build strict, numeric-only ImageMagick MVG drawing commands relative to the
+// cropped output image (cropX, cropY). Uses the exact same midpoint quadratic
+// Bezier smoothing as the live QML Canvas so preview and export match.
+function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
+  if (!Array.isArray(strokes) || strokes.length === 0) return ""
+  var ox = Number(cropX) || 0
+  var oy = Number(cropY) || 0
+  var cw = Math.max(1, Number(cropW) || 1)
+  var ch = Math.max(1, Number(cropH) || 1)
+
+  var lines = [
+    "stroke-antialias 1",
+    "stroke-linecap round",
+    "stroke-linejoin round",
+    "stroke-opacity 1"
+  ]
+
+  var rendered = 0
+  var limit = Math.min(strokes.length, MAX_STROKES)
+  for (var i = 0; i < limit; i++) {
+    var st = strokes[i]
+    if (!st || !Array.isArray(st.points) || st.points.length === 0) continue
+    var color = sanitizeHexColor(st.color, "")
+    if (!/^#[0-9a-f]{6}$/.test(color)) continue
+    var w = clamp(Number(st.width) || DEFAULT_BRUSH_SIZE, 1, 256)
+    var pts = st.points
+
+    // Quick bounding-box reject against the visible crop (+ stroke pad)
+    var pad = w + 2
+    var minX = Infinity
+    var minY = Infinity
+    var maxX = -Infinity
+    var maxY = -Infinity
+    for (var b = 0; b < pts.length; b++) {
+      var bx = (Number(pts[b].x) || 0) - ox
+      var by = (Number(pts[b].y) || 0) - oy
+      if (bx < minX) minX = bx
+      if (by < minY) minY = by
+      if (bx > maxX) maxX = bx
+      if (by > maxY) maxY = by
+    }
+    if (maxX < -pad || maxY < -pad || minX > cw + pad || minY > ch + pad) continue
+
+    var p0x = (Number(pts[0].x) || 0) - ox
+    var p0y = (Number(pts[0].y) || 0) - oy
+
+    if (pts.length === 1) {
+      var r = Math.max(0.5, w / 2)
+      lines.push("stroke none")
+      lines.push("fill " + color)
+      lines.push("circle " + formatCoord(p0x) + "," + formatCoord(p0y) + " "
+        + formatCoord(p0x + r) + "," + formatCoord(p0y))
+      rendered += 1
+      continue
+    }
+
+    var pathParts = ["M " + formatCoord(p0x) + "," + formatCoord(p0y)]
+    if (pts.length === 2 || st.straight === true) {
+      var last = pts[pts.length - 1]
+      var lx = (Number(last.x) || 0) - ox
+      var ly = (Number(last.y) || 0) - oy
+      pathParts.push("L " + formatCoord(lx) + "," + formatCoord(ly))
+    } else {
+      for (var k = 1; k < pts.length - 1; k++) {
+        var cx = (Number(pts[k].x) || 0) - ox
+        var cy = (Number(pts[k].y) || 0) - oy
+        var nx = (Number(pts[k + 1].x) || 0) - ox
+        var ny = (Number(pts[k + 1].y) || 0) - oy
+        var mx = (cx + nx) / 2
+        var my = (cy + ny) / 2
+        pathParts.push("Q " + formatCoord(cx) + "," + formatCoord(cy) + " "
+          + formatCoord(mx) + "," + formatCoord(my))
+      }
+      var end = pts[pts.length - 1]
+      pathParts.push("L " + formatCoord((Number(end.x) || 0) - ox) + ","
+        + formatCoord((Number(end.y) || 0) - oy))
+    }
+
+    lines.push("fill none")
+    lines.push("stroke " + color)
+    lines.push("stroke-width " + formatCoord(w))
+    lines.push("path '" + pathParts.join(" ") + "'")
+    rendered += 1
+  }
+
+  return rendered > 0 ? lines.join("\n") + "\n" : ""
 }

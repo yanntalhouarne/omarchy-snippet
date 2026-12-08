@@ -58,9 +58,10 @@ Item {
   property int imagePixelW: 0
   property int imagePixelH: 0
 
-  // Cached exact-resolution cropped PNG for the current selection
+  // Cached exact-resolution cropped PNG for the current selection + strokes
   property string croppedCachePath: ""
   property string croppedCacheKey: ""
+  property string lastMvgPath: ""
   property string pendingAction: "" // "copy" | "save" | "saveAs" | ""
   property string pendingSaveAsDir: ""
   property string pendingSaveAsPath: ""
@@ -68,6 +69,20 @@ Item {
   property bool pendingSaveAsOverwrite: false
   property bool pendingSaveAsSetDefault: false
   property bool busyAction: false
+
+  // Drawing / annotation state (coordinates stored in full capture pixel space
+  // so strokes stay anchored to the exact pixels if the user adjusts crop)
+  property bool drawMode: false
+  property string brushColor: Model.DEFAULT_BRUSH_COLOR
+  property int brushSize: Model.DEFAULT_BRUSH_SIZE
+  property var strokes: []
+  property var activeStroke: null
+  property var undoHistory: []
+  property var redoHistory: []
+  property int strokeRevision: 0
+  property real drawCursorX: -1
+  property real drawCursorY: -1
+  property bool drawCursorInside: false
 
   // Logical selection rectangle inside the fullscreen overlay window
   property real selX: 0
@@ -159,6 +174,8 @@ Item {
     root.imagePixelH = 0
     root.croppedCachePath = ""
     root.croppedCacheKey = ""
+    root.lastMvgPath = ""
+    _clearAnnotationsAll()
     _cleanupTempDir()
   }
 
@@ -214,6 +231,8 @@ Item {
   function _resetInteractiveUi() {
     root.menuVisible = false
     root.menuHighlight = -1
+    root.drawMode = false
+    root.drawCursorInside = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsSetDefault = false
@@ -332,6 +351,202 @@ Item {
     dismiss()
   }
 
+  function _clearAnnotationsAll() {
+    root.strokes = []
+    root.activeStroke = null
+    root.undoHistory = []
+    root.redoHistory = []
+    root.strokeRevision += 1
+    _repaintStrokeCanvases()
+  }
+
+  function _repaintStrokeCanvases() {
+    if (strokeCanvas.available) strokeCanvas.requestPaint()
+    if (recropStrokeCanvas.available && recropStrokeCanvas.visible) recropStrokeCanvas.requestPaint()
+  }
+
+  function toggleDrawMode() {
+    closeContextMenu()
+    if (root.phase !== "preview") return
+    root.drawMode = !root.drawMode
+    if (!root.drawMode) {
+      annotationBar.closeCustomColor()
+      root.activeStroke = null
+      root.drawCursorInside = false
+      _repaintStrokeCanvases()
+    }
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function setBrushColor(hexColor) {
+    root.brushColor = Model.sanitizeHexColor(hexColor, root.brushColor)
+  }
+
+  function setBrushSize(sizePx) {
+    root.brushSize = Model.clampBrushSize(sizePx)
+  }
+
+  function stepBrushSize(direction) {
+    var cur = root.brushSize
+    var delta = direction > 0 ? (cur >= 12 ? 2 : 1) : (cur > 12 ? -2 : -1)
+    root.brushSize = Model.clampBrushSize(cur + delta)
+  }
+
+  function _pushUndoSnapshot(snapshot) {
+    var next = root.undoHistory.slice()
+    next.push(Model.cloneStrokes(snapshot))
+    if (next.length > 80) next.shift()
+    root.undoHistory = next
+  }
+
+  function beginStroke(localX, localY, isShift) {
+    if (root.strokes.length >= Model.MAX_STROKES) return
+    if (Model.countStrokePoints(root.strokes) >= Model.MAX_TOTAL_POINTS) return
+    var pt = Model.paintedToImagePoint(
+      localX, localY, strokeCanvas.width, strokeCanvas.height,
+      root.cropX, root.cropY, root.cropW, root.cropH)
+    var pixelWidth = Math.max(1, root.brushSize * previewLayer.displayScale)
+    root.activeStroke = {
+      color: Model.sanitizeHexColor(root.brushColor, Model.DEFAULT_BRUSH_COLOR),
+      width: pixelWidth,
+      straight: isShift === true,
+      points: [pt]
+    }
+    _repaintStrokeCanvases()
+  }
+
+  function extendStroke(localX, localY, isShift) {
+    var st = root.activeStroke
+    if (!st) return
+    var pt = Model.paintedToImagePoint(
+      localX, localY, strokeCanvas.width, strokeCanvas.height,
+      root.cropX, root.cropY, root.cropW, root.cropH)
+    st.straight = isShift === true
+    if (st.straight) {
+      if (st.points.length === 1) st.points.push(pt)
+      else st.points[st.points.length - 1] = pt
+      _repaintStrokeCanvases()
+      return
+    }
+    var minImgDist = Model.MIN_POINT_DISTANCE * (root.cropW / Math.max(1, strokeCanvas.width))
+    var prev = st.points[st.points.length - 1]
+    if (!Model.shouldAppendPoint(prev, pt, Math.max(0.75, minImgDist))) return
+    if (Model.countStrokePoints(root.strokes) + st.points.length >= Model.MAX_TOTAL_POINTS) return
+    st.points.push(pt)
+    _repaintStrokeCanvases()
+  }
+
+  function finishStroke() {
+    var st = root.activeStroke
+    if (!st || !st.points || st.points.length === 0) {
+      root.activeStroke = null
+      return
+    }
+    // Collapse straight-line stroke to its two endpoints so serialization is minimal.
+    var pts = st.straight && st.points.length > 2
+      ? [st.points[0], st.points[st.points.length - 1]]
+      : st.points.slice()
+    _pushUndoSnapshot(root.strokes)
+    var next = root.strokes.slice()
+    next.push({
+      color: st.color,
+      width: st.width,
+      straight: st.straight === true,
+      points: pts
+    })
+    root.activeStroke = null
+    root.strokes = next
+    root.redoHistory = []
+    root.strokeRevision += 1
+    _repaintStrokeCanvases()
+  }
+
+  function undoStroke() {
+    if (root.undoHistory.length === 0) return
+    var hist = root.undoHistory.slice()
+    var prev = hist.pop()
+    var nextRedo = root.redoHistory.slice()
+    nextRedo.push(Model.cloneStrokes(root.strokes))
+    if (nextRedo.length > 80) nextRedo.shift()
+    root.undoHistory = hist
+    root.redoHistory = nextRedo
+    root.strokes = prev
+    root.activeStroke = null
+    root.strokeRevision += 1
+    _repaintStrokeCanvases()
+  }
+
+  function redoStroke() {
+    if (root.redoHistory.length === 0) return
+    var rhist = root.redoHistory.slice()
+    var restored = rhist.pop()
+    _pushUndoSnapshot(root.strokes)
+    root.redoHistory = rhist
+    root.strokes = restored
+    root.activeStroke = null
+    root.strokeRevision += 1
+    _repaintStrokeCanvases()
+  }
+
+  function clearStrokes() {
+    if (root.strokes.length === 0) return
+    _pushUndoSnapshot(root.strokes)
+    root.strokes = []
+    root.activeStroke = null
+    root.redoHistory = []
+    root.strokeRevision += 1
+    _repaintStrokeCanvases()
+  }
+
+  // Shared midpoint quadratic Bezier renderer matching Model.buildMagickMvg.
+  function _paintStrokes(ctx, canvasW, canvasH, originX, originY, viewW, viewH, includeActive) {
+    ctx.clearRect(0, 0, canvasW, canvasH)
+    if (canvasW <= 0 || canvasH <= 0 || viewW <= 0 || viewH <= 0) return
+    var sx = canvasW / viewW
+    var sy = canvasH / viewH
+    var sw = (sx + sy) / 2
+    ctx.lineCap = "round"
+    ctx.lineJoin = "round"
+
+    var drawOne = function(st) {
+      if (!st || !st.points || st.points.length === 0) return
+      var pts = st.points
+      var color = Model.sanitizeHexColor(st.color, Model.DEFAULT_BRUSH_COLOR)
+      var lineW = Math.max(1, (Number(st.width) || 2) * sw)
+      var x0 = (pts[0].x - originX) * sx
+      var y0 = (pts[0].y - originY) * sy
+
+      ctx.beginPath()
+      if (pts.length === 1) {
+        ctx.fillStyle = color
+        ctx.arc(x0, y0, Math.max(0.75, lineW / 2), 0, Math.PI * 2)
+        ctx.fill()
+        return
+      }
+      ctx.strokeStyle = color
+      ctx.lineWidth = lineW
+      ctx.moveTo(x0, y0)
+      if (pts.length === 2 || st.straight === true) {
+        var last = pts[pts.length - 1]
+        ctx.lineTo((last.x - originX) * sx, (last.y - originY) * sy)
+      } else {
+        for (var k = 1; k < pts.length - 1; k++) {
+          var cx = (pts[k].x - originX) * sx
+          var cy = (pts[k].y - originY) * sy
+          var nx = (pts[k + 1].x - originX) * sx
+          var ny = (pts[k + 1].y - originY) * sy
+          ctx.quadraticCurveTo(cx, cy, (cx + nx) / 2, (cy + ny) / 2)
+        }
+        var end = pts[pts.length - 1]
+        ctx.lineTo((end.x - originX) * sx, (end.y - originY) * sy)
+      }
+      ctx.stroke()
+    }
+
+    for (var i = 0; i < root.strokes.length; i++) drawOne(root.strokes[i])
+    if (includeActive && root.activeStroke) drawOne(root.activeStroke)
+  }
+
   function _beginCaptureFlow(mode, delaySec) {
     var screenObj = _pickTargetScreen()
     if (!screenObj) {
@@ -343,6 +558,7 @@ Item {
     root.captureOutputName = Model.sanitizeOutputName(screenObj.name)
     root.captureMode = mode === "fullscreen" ? "fullscreen" : "region"
     _resetInteractiveUi()
+    _clearAnnotationsAll()
 
     var delay = Math.max(0, Math.round(Number(delaySec) || 0))
     if (delay > 0) {
@@ -462,6 +678,7 @@ Item {
     return String(root.captureSeq) + ":"
       + String(root.cropX) + "," + String(root.cropY) + ","
       + String(root.cropW) + "," + String(root.cropH)
+      + ":r" + String(root.strokeRevision)
   }
 
   function _enterPreviewFromSelection() {
@@ -470,6 +687,8 @@ Item {
     if (root.cropW <= 0 || root.cropH <= 0) return
     root.menuVisible = false
     root.menuHighlight = -1
+    root.drawMode = false
+    root.drawCursorInside = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsError = ""
@@ -479,7 +698,10 @@ Item {
     root.adjustMode = false
     root.tooSmallHint = false
     root.phase = "preview"
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() {
+      root._repaintStrokeCanvases()
+      keyCatcher.forceActiveFocus()
+    })
   }
 
   function _enterFullscreenFromCurrentCapture() {
@@ -498,6 +720,8 @@ Item {
     root.cropH = root.imagePixelH
     root.menuVisible = false
     root.menuHighlight = -1
+    root.drawMode = false
+    root.drawCursorInside = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsError = ""
@@ -507,13 +731,18 @@ Item {
     root.adjustMode = false
     root.tooSmallHint = false
     root.phase = "preview"
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() {
+      root._repaintStrokeCanvases()
+      keyCatcher.forceActiveFocus()
+    })
   }
 
   function enterRecrop() {
     if (!root.captureImagePath || root.imagePixelW <= 0 || root.imagePixelH <= 0) return
     root.menuVisible = false
     root.menuHighlight = -1
+    root.drawMode = false
+    root.drawCursorInside = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsError = ""
@@ -527,12 +756,17 @@ Item {
     }
     root.adjustMode = true
     root.phase = "selecting"
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    Qt.callLater(function() {
+      root._repaintStrokeCanvases()
+      keyCatcher.forceActiveFocus()
+    })
   }
 
   function startNewCapture(mode) {
     root.menuVisible = false
     root.menuHighlight = -1
+    root.drawMode = false
+    root.drawCursorInside = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsError = ""
@@ -635,8 +869,11 @@ Item {
     root.busyAction = true
     root.pendingAction = action
     var pixelRect = { x: root.cropX, y: root.cropY, width: root.cropW, height: root.cropH }
+    var fullCrop = Model.isFullImageCrop(pixelRect, root.imagePixelW, root.imagePixelH)
+    var mvgText = Model.buildMagickMvg(root.strokes, root.cropX, root.cropY, root.cropW, root.cropH)
+    var hasDrawings = mvgText.length > 0
 
-    if (Model.isFullImageCrop(pixelRect, root.imagePixelW, root.imagePixelH)) {
+    if (fullCrop && !hasDrawings) {
       _dispatchReadyPng(root.captureImagePath)
       return
     }
@@ -647,30 +884,50 @@ Item {
       return
     }
 
-    var geom = Model.magickCropGeometry(pixelRect)
-    if (!geom) {
+    var geom = fullCrop ? "" : Model.magickCropGeometry(pixelRect)
+    if (!fullCrop && !geom) {
       _setErrorStatus(strings.t("error.crop"))
       return
     }
 
-    var outPath = root.tempDir + "/snip-" + String(root.captureSeq) + "-"
+    var outPath = root.tempDir + "/snip-" + String(root.captureSeq)
+      + "-r" + String(root.strokeRevision) + "-"
       + String(root.cropX) + "_" + String(root.cropY) + "_"
       + String(root.cropW) + "x" + String(root.cropH) + ".png"
 
     if (root.croppedCachePath && root.croppedCachePath !== outPath)
       Quickshell.execDetached(["rm", "-f", "--", root.croppedCachePath])
 
-    cropProc.targetPath = outPath
-    cropProc.cacheKey = key
-    cropProc.token = root.sessionToken
-    cropProc.command = [
-      "magick",
-      "png:" + root.captureImagePath,
-      "-crop", geom,
-      "+repage",
-      "png:" + outPath
-    ]
-    cropProc.running = true
+    if (!hasDrawings) {
+      cropProc.hasDrawings = false
+      cropProc.targetPath = outPath
+      cropProc.cacheKey = key
+      cropProc.token = root.sessionToken
+      cropProc.command = [
+        "magick",
+        "png:" + root.captureImagePath,
+        "-crop", geom,
+        "+repage",
+        "png:" + outPath
+      ]
+      cropProc.running = true
+      return
+    }
+
+    var mvgPath = root.tempDir + "/strokes-" + String(root.captureSeq)
+      + "-r" + String(root.strokeRevision) + ".mvg"
+    if (root.lastMvgPath && root.lastMvgPath !== mvgPath)
+      Quickshell.execDetached(["rm", "-f", "--", root.lastMvgPath])
+    root.lastMvgPath = mvgPath
+
+    mvgFile.pendingGeom = geom
+    mvgFile.pendingFullCrop = fullCrop
+    mvgFile.pendingOutPath = outPath
+    mvgFile.pendingCacheKey = key
+    mvgFile.pendingMvgPath = mvgPath
+    mvgFile.token = root.sessionToken
+    mvgFile.path = mvgPath
+    mvgFile.setText(mvgText)
   }
 
   function _dispatchReadyPng(pngPath) {
@@ -777,19 +1034,30 @@ Item {
   }
 
   // Context menu descriptor list (depends on active phase)
-  readonly property var contextEntries: [
-    { kind: "item", id: "copy",       icon: "󰆏", label: strings.t("context.copy"),       shortcut: "Ctrl+C" },
-    { kind: "item", id: "save",       icon: "󰆓", label: strings.t("context.save"),       shortcut: "Ctrl+S" },
-    { kind: "item", id: "saveAs",     icon: "󰝰", label: strings.t("context.saveAs"),     shortcut: "Ctrl+Shift+S" },
-    { kind: "sep" },
-    root.phase === "selecting"
-      ? { kind: "item", id: "done",   icon: "󰄬", label: strings.t("select.done"),        shortcut: "Enter" }
-      : { kind: "item", id: "recrop", icon: "󰆞", label: strings.t("context.recrop"),     shortcut: "R" },
-    { kind: "item", id: "newSnip",    icon: "󰐕", label: strings.t("context.newSnip"),    shortcut: "N" },
-    { kind: "item", id: "fullscreen", icon: "󰊓", label: strings.t("context.fullscreen"), shortcut: "F" },
-    { kind: "sep" },
-    { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
-  ]
+  readonly property var contextEntries: root.phase === "selecting"
+    ? [
+        { kind: "item", id: "copy",       icon: "󰆏", label: strings.t("context.copy"),       shortcut: "Ctrl+C" },
+        { kind: "item", id: "save",       icon: "󰆓", label: strings.t("context.save"),       shortcut: "Ctrl+S" },
+        { kind: "item", id: "saveAs",     icon: "󰝰", label: strings.t("context.saveAs"),     shortcut: "Ctrl+Shift+S" },
+        { kind: "sep" },
+        { kind: "item", id: "done",       icon: "󰄬", label: strings.t("select.done"),        shortcut: "Enter" },
+        { kind: "item", id: "newSnip",    icon: "󰐕", label: strings.t("context.newSnip"),    shortcut: "N" },
+        { kind: "item", id: "fullscreen", icon: "󰊓", label: strings.t("context.fullscreen"), shortcut: "F" },
+        { kind: "sep" },
+        { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
+      ]
+    : [
+        { kind: "item", id: "copy",       icon: "󰆏", label: strings.t("context.copy"),       shortcut: "Ctrl+C" },
+        { kind: "item", id: "save",       icon: "󰆓", label: strings.t("context.save"),       shortcut: "Ctrl+S" },
+        { kind: "item", id: "saveAs",     icon: "󰝰", label: strings.t("context.saveAs"),     shortcut: "Ctrl+Shift+S" },
+        { kind: "sep" },
+        { kind: "item", id: "draw",       icon: "󰏫", label: root.drawMode ? strings.t("context.stopDraw") : strings.t("context.draw"), shortcut: "D" },
+        { kind: "item", id: "recrop",     icon: "󰆞", label: strings.t("context.recrop"),     shortcut: "R" },
+        { kind: "item", id: "newSnip",    icon: "󰐕", label: strings.t("context.newSnip"),    shortcut: "N" },
+        { kind: "item", id: "fullscreen", icon: "󰊓", label: strings.t("context.fullscreen"), shortcut: "F" },
+        { kind: "sep" },
+        { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
+      ]
 
   function _moveMenuHighlight(step) {
     var list = root.contextEntries
@@ -809,6 +1077,7 @@ Item {
     if (actionId === "copy") requestCopy()
     else if (actionId === "save") requestQuickSave()
     else if (actionId === "saveAs") openSaveAs(true)
+    else if (actionId === "draw") toggleDrawMode()
     else if (actionId === "recrop") enterRecrop()
     else if (actionId === "done") _enterPreviewFromSelection()
     else if (actionId === "newSnip") startNewCapture("region")
@@ -939,15 +1208,54 @@ Item {
     }
   }
 
+  FileView {
+    id: mvgFile
+    atomicWrites: true
+    preload: false
+    watchChanges: false
+    printErrors: false
+    property string pendingGeom: ""
+    property bool pendingFullCrop: false
+    property string pendingOutPath: ""
+    property string pendingCacheKey: ""
+    property string pendingMvgPath: ""
+    property int token: 0
+    onSaved: {
+      if (token !== root.sessionToken || !root.busyAction) return
+      var args = ["magick", "png:" + root.captureImagePath]
+      if (!pendingFullCrop) {
+        args.push("-crop")
+        args.push(pendingGeom)
+        args.push("+repage")
+      }
+      args.push("-draw")
+      args.push("@" + pendingMvgPath)
+      args.push("-depth")
+      args.push("8")
+      args.push("png:" + pendingOutPath)
+      cropProc.hasDrawings = true
+      cropProc.targetPath = pendingOutPath
+      cropProc.cacheKey = pendingCacheKey
+      cropProc.token = token
+      cropProc.command = args
+      cropProc.running = true
+    }
+    onSaveFailed: {
+      if (token !== root.sessionToken) return
+      root._setErrorStatus(strings.t("error.annotate"))
+    }
+  }
+
   Process {
     id: cropProc
+    property bool hasDrawings: false
     property string targetPath: ""
     property string cacheKey: ""
     property int token: 0
     onExited: function(code) {
       if (token !== root.sessionToken) return
       if (code !== 0 || !targetPath) {
-        root._setErrorStatus(strings.t("error.crop"))
+        root._setErrorStatus(strings.t(hasDrawings ? "error.annotate" : "error.crop"))
         return
       }
       root.croppedCachePath = targetPath
@@ -1167,9 +1475,10 @@ Item {
     Item {
       id: keyCatcher
       anchors.fill: parent
-      focus: !root.saveAsOpen && !standaloneFolderPicker.newFolderOpen
+      focus: !root.saveAsOpen && !standaloneFolderPicker.newFolderOpen && !annotationBar.inputActive
 
       Keys.onPressed: function(event) {
+        if (annotationBar.inputActive) return
         if (root.phase === "chooseFolder") {
           if (event.key === Qt.Key_Escape) {
             if (standaloneFolderPicker.newFolderOpen) standaloneFolderPicker.closeNewFolder()
@@ -1256,6 +1565,24 @@ Item {
           } else if (ctrl && event.key === Qt.Key_S) {
             root.requestQuickSave()
             event.accepted = true
+          } else if (ctrl && shift && event.key === Qt.Key_Z) {
+            root.redoStroke()
+            event.accepted = true
+          } else if (ctrl && event.key === Qt.Key_Z) {
+            root.undoStroke()
+            event.accepted = true
+          } else if (ctrl && event.key === Qt.Key_Y) {
+            root.redoStroke()
+            event.accepted = true
+          } else if (event.key === Qt.Key_D && !ctrl) {
+            root.toggleDrawMode()
+            event.accepted = true
+          } else if (root.drawMode && event.key === Qt.Key_BracketLeft && !ctrl) {
+            root.stepBrushSize(-1)
+            event.accepted = true
+          } else if (root.drawMode && event.key === Qt.Key_BracketRight && !ctrl) {
+            root.stepBrushSize(1)
+            event.accepted = true
           } else if (event.key === Qt.Key_N && !shift) {
             root.startNewCapture("region")
             event.accepted = true
@@ -1280,6 +1607,22 @@ Item {
       readonly property color scrimColor: Qt.rgba(0, 0, 0, 0.45)
       readonly property bool showCutout: root.hasSelection && root.selW > 0 && root.selH > 0
       readonly property bool showGuides: root.pointerInside && !root.isDragging && !root.adjustMode && !showCutout
+
+      // Show existing annotations in place while adjusting crop so users don't
+      // accidentally slice off drawn callouts.
+      Canvas {
+        id: recropStrokeCanvas
+        anchors.fill: parent
+        visible: root.adjustMode && root.strokes.length > 0 && root.imagePixelW > 0 && root.imagePixelH > 0
+        antialiasing: true
+        onPaint: {
+          var ctx = getContext("2d")
+          root._paintStrokes(ctx, width, height, 0, 0, root.imagePixelW, root.imagePixelH, false)
+        }
+        onVisibleChanged: if (visible) requestPaint()
+        onWidthChanged: if (visible) requestPaint()
+        onHeightChanged: if (visible) requestPaint()
+      }
 
       // Full scrim when no box has been started yet
       Rectangle {
@@ -1737,16 +2080,18 @@ Item {
       readonly property int chromeExtraW: Commons.Style.spacing.panelPadding * 2 + Commons.Style.space(28)
       readonly property int chromeExtraH: toolbarRow.implicitHeight
         + statusRow.implicitHeight
+        + (root.drawMode ? annotationBar.implicitHeight + Commons.Style.spacing.lg : 0)
         + (root.saveAsOpen ? saveAsBox.implicitHeight + Commons.Style.spacing.lg : 0)
         + Commons.Style.spacing.panelPadding * 2
         + Commons.Style.spacing.lg * 3
         + Commons.Style.space(28)
       readonly property int minCardW: Math.max(
-        Commons.Style.space(root.saveAsOpen ? 760 : 580),
+        Commons.Style.space(root.saveAsOpen ? 760 : 620),
+        root.drawMode ? Math.ceil(annotationBar.implicitWidth + Commons.Style.spacing.xxl * 2 + Commons.Style.space(16)) : 0,
         Math.ceil(toolbarLeftRow.implicitWidth + toolbarButtonsRow.implicitWidth + Commons.Style.space(48) + Commons.Style.spacing.xxl * 2))
       readonly property int minCardH: root.folderBrowserOpen
         ? Commons.Style.space(520)
-        : (root.saveAsOpen ? Commons.Style.space(360) : Commons.Style.space(280))
+        : (root.saveAsOpen ? Commons.Style.space(360) : (root.drawMode ? Commons.Style.space(340) : Commons.Style.space(280)))
       readonly property var cardSize: Model.computePreviewCardSize(
         Math.round(root.cropW / displayScale), Math.round(root.cropH / displayScale),
         overlay.width, overlay.height,
@@ -1868,6 +2213,22 @@ Item {
               }
 
               Button {
+                iconText: "󰏫"
+                text: strings.t("preview.draw")
+                selected: root.drawMode
+                active: !root.drawMode && root.strokes.length > 0
+                tooltipText: Model.neutralizeMarkup(
+                  root.strokes.length > 0
+                    ? strings.t("preview.drawTooltip") + " — "
+                      + strings.tn("draw.strokeCount", root.strokes.length)
+                          .arg(Commons.I18n.formatNumber(root.strokes.length))
+                    : strings.t("preview.drawTooltip"))
+                verticalPadding: Commons.Style.spacing.xs
+                horizontalPadding: Commons.Style.spacing.lg
+                onClicked: root.toggleDrawMode()
+              }
+
+              Button {
                 iconText: root.justCopied ? "󰄬" : "󰆏"
                 text: strings.t("preview.copy")
                 tooltipText: Model.neutralizeMarkup(strings.t("preview.copyTooltip"))
@@ -1913,6 +2274,25 @@ Item {
                 onClicked: root.dismiss()
               }
             }
+          }
+
+          // ---- Optional inline drawing toolbar (color, thickness, undo/redo/clear)
+          AnnotationBar {
+            id: annotationBar
+            visible: root.drawMode
+            Layout.fillWidth: true
+            strings: root.i18nStrings
+            brushColor: root.brushColor
+            brushSize: root.brushSize
+            canUndo: root.undoHistory.length > 0
+            canRedo: root.redoHistory.length > 0
+            strokeCount: root.strokes.length
+            onColorPicked: function(hex) { root.setBrushColor(hex) }
+            onSizePicked: function(px) { root.setBrushSize(px) }
+            onUndoRequested: root.undoStroke()
+            onRedoRequested: root.redoStroke()
+            onClearRequested: root.clearStrokes()
+            onFocusReturned: Qt.callLater(function() { keyCatcher.forceActiveFocus() })
           }
 
           // ---- Optional inline Save As drawer with graphical FolderPicker
@@ -2145,7 +2525,7 @@ Item {
             }
           }
 
-          // ---- Framed screenshot canvas (right-click anywhere to copy / save)
+          // ---- Framed screenshot canvas (draw with left-drag in Draw mode; right-click anywhere to copy / save)
           Rectangle {
             id: canvasWell
             Layout.fillWidth: true
@@ -2154,8 +2534,31 @@ Item {
             radius: Commons.Style.cornerRadius
             color: Commons.Util.alpha(Commons.Color.popups.text, 0.04)
             border.width: 1
-            border.color: Commons.Util.alpha(Commons.Color.popups.text, 0.14)
+            border.color: root.drawMode
+              ? Commons.Util.alpha(Commons.Color.accent, 0.45)
+              : Commons.Util.alpha(Commons.Color.popups.text, 0.14)
             clip: true
+
+            // Keep spatial screenshot and drawing coordinates unmirrored in RTL locales.
+            LayoutMirroring.enabled: false
+            LayoutMirroring.childrenInherit: true
+
+            // Outer matte MouseArea keeps right-click Copy/Save working around the image frame.
+            MouseArea {
+              anchors.fill: parent
+              acceptedButtons: Qt.LeftButton | Qt.RightButton
+              cursorShape: Qt.ArrowCursor
+              onPressed: function(mouse) {
+                if (mouse.button === Qt.RightButton) {
+                  var pt = mapToItem(overlay.contentItem, mouse.x, mouse.y)
+                  root.openContextMenu(pt.x, pt.y)
+                } else if (root.menuVisible) {
+                  root.closeContextMenu()
+                } else if (annotationBar.customColorOpen) {
+                  annotationBar.closeCustomColor()
+                }
+              }
+            }
 
             Image {
               id: previewImage
@@ -2172,6 +2575,107 @@ Item {
                 : Qt.rect(0, 0, 0, 0)
             }
 
+            // Live vector stroke overlay pinned exactly to the painted image rect
+            Canvas {
+              id: strokeCanvas
+              visible: previewImage.paintedWidth > 0 && previewImage.paintedHeight > 0
+              x: previewImage.x + (previewImage.width - previewImage.paintedWidth) / 2
+              y: previewImage.y + (previewImage.height - previewImage.paintedHeight) / 2
+              width: Math.max(0, previewImage.paintedWidth)
+              height: Math.max(0, previewImage.paintedHeight)
+              antialiasing: true
+              clip: true
+
+              onPaint: {
+                var ctx = getContext("2d")
+                root._paintStrokes(ctx, width, height, root.cropX, root.cropY, root.cropW, root.cropH, true)
+              }
+              onWidthChanged: if (visible) requestPaint()
+              onHeightChanged: if (visible) requestPaint()
+
+              MouseArea {
+                id: drawMouse
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                hoverEnabled: true
+                cursorShape: root.drawMode ? Qt.CrossCursor : Qt.ArrowCursor
+
+                onEntered: root.drawCursorInside = true
+                onExited: root.drawCursorInside = false
+
+                onPressed: function(mouse) {
+                  root.drawCursorX = mouse.x
+                  root.drawCursorY = mouse.y
+                  if (mouse.button === Qt.RightButton) {
+                    if (root.activeStroke) {
+                      root.activeStroke = null
+                      root._repaintStrokeCanvases()
+                    }
+                    var pt = mapToItem(overlay.contentItem, mouse.x, mouse.y)
+                    root.openContextMenu(pt.x, pt.y)
+                    return
+                  }
+                  if (root.menuVisible) {
+                    root.closeContextMenu()
+                    return
+                  }
+                  if (annotationBar.customColorOpen) {
+                    annotationBar.closeCustomColor()
+                  }
+                  if (!root.drawMode) return
+                  var shift = (mouse.modifiers & Qt.ShiftModifier) !== 0
+                  root.beginStroke(mouse.x, mouse.y, shift)
+                }
+
+                onPositionChanged: function(mouse) {
+                  root.drawCursorX = mouse.x
+                  root.drawCursorY = mouse.y
+                  root.drawCursorInside = true
+                  if (!root.drawMode || !root.activeStroke) return
+                  var shift = (mouse.modifiers & Qt.ShiftModifier) !== 0
+                  root.extendStroke(mouse.x, mouse.y, shift)
+                }
+
+                onReleased: function(mouse) {
+                  if (mouse.button === Qt.LeftButton && root.activeStroke) {
+                    root.finishStroke()
+                  }
+                }
+
+                onCanceled: {
+                  if (root.activeStroke) {
+                    root.activeStroke = null
+                    root._repaintStrokeCanvases()
+                  }
+                }
+              }
+
+              // Live scaled brush size preview ring under the pointer in Draw mode
+              Rectangle {
+                visible: root.drawMode && root.drawCursorInside && !root.menuVisible && root.cropW > 0
+                readonly property real visualDiam: Math.max(
+                  6,
+                  Math.round(root.brushSize * previewLayer.displayScale * (strokeCanvas.width / Math.max(1, root.cropW))))
+                width: visualDiam
+                height: visualDiam
+                radius: width / 2
+                x: Math.round(root.drawCursorX - width / 2)
+                y: Math.round(root.drawCursorY - height / 2)
+                color: Commons.Util.alpha(Qt.color(root.brushColor), 0.28)
+                border.width: 1
+                border.color: root.brushColor
+
+                Rectangle {
+                  anchors.fill: parent
+                  anchors.margins: -1
+                  radius: width / 2
+                  color: "transparent"
+                  border.width: 1
+                  border.color: Qt.rgba(0, 0, 0, 0.45)
+                }
+              }
+            }
+
             // Crisp hairline around the painted image so dark shots stay separated
             Rectangle {
               visible: previewImage.paintedWidth > 0 && previewImage.paintedHeight > 0
@@ -2182,20 +2686,6 @@ Item {
               color: "transparent"
               border.width: 1
               border.color: Commons.Util.alpha(Commons.Color.popups.text, 0.24)
-            }
-
-            MouseArea {
-              anchors.fill: parent
-              acceptedButtons: Qt.LeftButton | Qt.RightButton
-              cursorShape: Qt.ArrowCursor
-              onPressed: function(mouse) {
-                if (mouse.button === Qt.RightButton) {
-                  var pt = mapToItem(overlay.contentItem, mouse.x, mouse.y)
-                  root.openContextMenu(pt.x, pt.y)
-                } else if (root.menuVisible) {
-                  root.closeContextMenu()
-                }
-              }
             }
           }
 
@@ -2221,7 +2711,8 @@ Item {
               Layout.fillWidth: true
               Layout.alignment: Qt.AlignVCenter
               text: root.busyAction ? strings.t("preview.working")
-                : (root.statusMessage !== "" ? root.statusMessage : strings.t("preview.hint"))
+                : (root.statusMessage !== "" ? root.statusMessage
+                : (root.drawMode ? strings.t("preview.drawHint") : strings.t("preview.hint")))
               color: root.statusTone === "success" ? Commons.Color.accent
                 : (root.statusTone === "error" ? Commons.Color.urgent
                 : Commons.Util.alpha(Commons.Color.popups.text, 0.64))
