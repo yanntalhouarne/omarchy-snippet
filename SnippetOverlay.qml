@@ -569,7 +569,7 @@ Item {
     folderField.text = Model.displayPath(targetDir, root.homeDir)
     saveAsFolderPicker.currentPath = targetDir
     root._syncingFolderField = false
-    root.folderBrowserOpen = expandBrowser === true
+    root.folderBrowserOpen = expandBrowser !== false
     root.saveAsOpen = true
     Qt.callLater(function() {
       filenameField.forceActiveFocus()
@@ -808,7 +808,7 @@ Item {
     closeContextMenu()
     if (actionId === "copy") requestCopy()
     else if (actionId === "save") requestQuickSave()
-    else if (actionId === "saveAs") openSaveAs(false)
+    else if (actionId === "saveAs") openSaveAs(true)
     else if (actionId === "recrop") enterRecrop()
     else if (actionId === "done") _enterPreviewFromSelection()
     else if (actionId === "newSnip") startNewCapture("region")
@@ -1237,7 +1237,7 @@ Item {
             root.requestCopy()
             event.accepted = true
           } else if (ctrl && shift && event.key === Qt.Key_S && root.hasSelection) {
-            root.openSaveAs(false)
+            root.openSaveAs(true)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_S && root.hasSelection) {
             root.requestQuickSave()
@@ -1251,7 +1251,7 @@ Item {
             root.requestCopy()
             event.accepted = true
           } else if (ctrl && shift && event.key === Qt.Key_S) {
-            root.openSaveAs(false)
+            root.openSaveAs(true)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_S) {
             root.requestQuickSave()
@@ -1901,7 +1901,7 @@ Item {
                 horizontalPadding: Commons.Style.spacing.lg
                 onClicked: {
                   if (root.saveAsOpen) root.closeSaveAs()
-                  else root.openSaveAs(false)
+                  else root.openSaveAs(true)
                 }
               }
 

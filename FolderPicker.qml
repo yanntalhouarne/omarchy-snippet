@@ -23,6 +23,19 @@ ColumnLayout {
   property bool newFolderOpen: false
   property string newFolderError: ""
   property bool creatingFolder: false
+  property string filterQuery: ""
+  readonly property string normalizedFilter: filterQuery.trim().toLowerCase()
+  readonly property int visibleMatchCount: {
+    var total = folderModel.count
+    var q = normalizedFilter
+    if (!q) return total
+    var hits = 0
+    for (var i = 0; i < total; i++) {
+      var name = String(folderModel.get(i, "fileName") || "").toLowerCase()
+      if (name.indexOf(q) !== -1) hits += 1
+    }
+    return hits
+  }
 
   signal pathPicked(string absolutePath)
 
@@ -50,6 +63,8 @@ ColumnLayout {
     if (!clean) return
     picker.newFolderOpen = false
     picker.newFolderError = ""
+    picker.filterQuery = ""
+    filterField.text = ""
     if (picker.currentPath !== clean) {
       picker.currentPath = clean
     } else {
@@ -369,6 +384,56 @@ ColumnLayout {
     wrapMode: Text.WordWrap
   }
 
+  // ---- Inline folder search / filter input (shown when current folder has entries)
+  RowLayout {
+    visible: picker.dirExists && (folderModel.count > 0 || picker.filterQuery !== "")
+    Layout.fillWidth: true
+    spacing: Commons.Style.spacing.xs
+
+    TextField {
+      id: filterField
+      Layout.fillWidth: true
+      foreground: Commons.Color.popups.text
+      placeholderText: picker.strings.t("folderPicker.filterPlaceholder")
+      font.pixelSize: Commons.Style.font.caption
+      verticalPadding: Commons.Style.spacing.xs
+      onTextChanged: picker.filterQuery = text
+      Keys.onEscapePressed: function(event) {
+        if (text !== "") {
+          text = ""
+          picker.filterQuery = ""
+          event.accepted = true
+        } else {
+          event.accepted = false
+        }
+      }
+      onAccepted: {
+        var q = picker.normalizedFilter
+        if (!q) return
+        for (var i = 0; i < folderModel.count; i++) {
+          var name = String(folderModel.get(i, "fileName") || "").toLowerCase()
+          if (name.indexOf(q) !== -1) {
+            var fp = String(folderModel.get(i, "filePath") || "")
+            if (fp) picker.navigateTo(fp)
+            return
+          }
+        }
+      }
+    }
+
+    Button {
+      visible: picker.filterQuery !== ""
+      iconText: "󰅖"
+      tooltipText: Model.neutralizeMarkup(picker.strings.t("folderPicker.filterClearTooltip"))
+      verticalPadding: Commons.Style.spacing.xxs
+      horizontalPadding: Commons.Style.spacing.sm
+      onClicked: {
+        filterField.text = ""
+        picker.filterQuery = ""
+      }
+    }
+  }
+
   // ---- Scrollable clickable subfolder list
   Rectangle {
     Layout.fillWidth: true
@@ -383,9 +448,9 @@ ColumnLayout {
       id: folderList
       anchors.fill: parent
       anchors.margins: Commons.Style.spacing.xs
-      visible: picker.dirExists && folderModel.count > 0
+      visible: picker.dirExists && picker.visibleMatchCount > 0
       model: folderModel
-      spacing: Commons.Style.spacing.xxs
+      spacing: 0
       boundsBehavior: Flickable.StopAtBounds
       clip: true
 
@@ -394,57 +459,79 @@ ColumnLayout {
         stepHeight: Commons.Style.spacing.popupRowHeight
       }
 
-      delegate: Rectangle {
-        id: dirRow
+      delegate: Item {
+        id: dirWrap
         required property string fileName
         required property string filePath
+        readonly property bool matches: picker.normalizedFilter === ""
+          || fileName.toLowerCase().indexOf(picker.normalizedFilter) !== -1
 
+        visible: matches
         width: folderList.width
-        height: Commons.Style.spacing.popupRowHeight
-        radius: Commons.Style.cornerRadius
-        color: dirMouse.containsMouse ? Commons.Style.hoverFill : "transparent"
+        height: matches ? Commons.Style.spacing.popupRowHeight + Commons.Style.spacing.xxs : 0
 
-        RowLayout {
-          anchors.fill: parent
-          anchors.leftMargin: Commons.Style.spacing.controlPaddingX
-          anchors.rightMargin: Commons.Style.spacing.controlPaddingX
-          spacing: Commons.Style.spacing.md
+        Rectangle {
+          id: dirRow
+          width: parent.width
+          height: Commons.Style.spacing.popupRowHeight
+          radius: Commons.Style.cornerRadius
+          color: dirMouse.containsMouse ? Commons.Style.hoverFill : "transparent"
 
-          PlainText {
-            text: "󰉋"
-            color: Commons.Color.accent
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.body
-            Layout.alignment: Qt.AlignVCenter
+          RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: Commons.Style.spacing.controlPaddingX
+            anchors.rightMargin: Commons.Style.spacing.controlPaddingX
+            spacing: Commons.Style.spacing.md
+
+            PlainText {
+              text: "󰉋"
+              color: Commons.Color.accent
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.body
+              Layout.alignment: Qt.AlignVCenter
+            }
+
+            PlainText {
+              text: Model.sanitizePlainText(dirWrap.fileName, 140)
+              color: Commons.Color.popups.text
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.body
+              elide: Text.ElideRight
+              Layout.fillWidth: true
+              Layout.alignment: Qt.AlignVCenter
+            }
+
+            PlainText {
+              text: picker.chevronGlyph
+              color: Commons.Util.alpha(Commons.Color.popups.text, dirMouse.containsMouse ? 0.72 : 0.30)
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.body
+              Layout.alignment: Qt.AlignVCenter
+            }
           }
 
-          PlainText {
-            text: Model.sanitizePlainText(dirRow.fileName, 140)
-            color: Commons.Color.popups.text
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.body
-            elide: Text.ElideRight
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignVCenter
+          MouseArea {
+            id: dirMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: picker.navigateTo(dirWrap.filePath)
           }
-
-          PlainText {
-            text: picker.chevronGlyph
-            color: Commons.Util.alpha(Commons.Color.popups.text, dirMouse.containsMouse ? 0.72 : 0.30)
-            font.family: Commons.Style.font.family
-            font.pixelSize: Commons.Style.font.body
-            Layout.alignment: Qt.AlignVCenter
-          }
-        }
-
-        MouseArea {
-          id: dirMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: picker.navigateTo(dirRow.filePath)
         }
       }
+    }
+
+    // No filter matches state
+    PlainText {
+      visible: picker.dirExists && folderModel.count > 0 && picker.visibleMatchCount === 0
+      anchors.centerIn: parent
+      width: Math.min(parent.width - Commons.Style.spacing.huge * 2, Commons.Style.space(360))
+      horizontalAlignment: Text.AlignHCenter
+      wrapMode: Text.WordWrap
+      text: picker.strings.t("folderPicker.noMatches").arg(Model.sanitizePlainText(picker.filterQuery, 60))
+      color: Commons.Util.alpha(Commons.Color.popups.text, 0.56)
+      font.family: Commons.Style.font.family
+      font.pixelSize: Commons.Style.font.caption
     }
 
     // Subtle scroll indicator thumb when list overflows
