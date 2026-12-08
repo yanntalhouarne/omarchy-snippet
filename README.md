@@ -7,12 +7,13 @@ A Windows Snipping Tool–style screenshot plugin for `omarchy-shell`. Click the
 ## Features
 
 - **Bar widget** placed in the `right` section by default (supports horizontal, vertical, and transparent bars).
-- **Instant frozen-screen region selection** with HiDPI-accurate native pixel cropping.
-- **Classic preview card** with top toolbar (`New`, `Crop`, `Copy`, `Save`, `Save as`, `Close`) and a **right-click context menu** right on the image.
-- **Adjust crop (`R`)** on the same frozen screenshot using 8 resize handles and drag-to-move, with right-click Copy/Save straight from the selection box.
-- **Quick modes** via right-click on the bar icon: **Region snip**, **Fullscreen snip**, **3s delay**, and **5s delay**.
-- **Inline Save As** with PNG filename and destination validation plus duplicate-file protection.
-- **Theme, motion, RTL & i18n ready** — runs inside `omarchy-shell` (no second Quickshell process), respects `omarchy toggle animations`, follows live theme colors and fonts, and loads translations from `i18n/`.
+- **Right-click bar menu with live options** — switch capture modes (**Region**, **Fullscreen**, **Delay 3s**, **Delay 5s**), toggle preferences without editing JSON, and pick your default save folder graphically.
+- **Instant frozen-screen region selection** with subtle crosshair alignment guides and HiDPI-accurate native pixel cropping.
+- **Classic preview card** with top toolbar (`New`, `Crop`, `Copy`, `Save`, `Save as`, `Close`) and a **right-click context menu** directly on the image.
+- **Adjust crop (`R`)** on the same frozen screenshot with 8 resize handles, drag-to-move, and arrow-key pixel nudging (`Shift+Arrow` for 10 px), plus right-click Copy/Save straight from the selection box.
+- **Native graphical folder browser** — click **Browse** in **Save as…**, click the folder path in the bottom-right status bar, or click **Save folder** in the bar menu to navigate folders with quick-place chips (`Screenshots`, `Pictures`, `Downloads`, `Documents`, `Home`), clickable breadcrumbs, hidden-folder toggle, and inline **New folder** creation.
+- **Safe Save As** — validates PNG filenames and paths, warns before overwriting an existing file with an explicit **Replace** button, and lets you mark any chosen folder as the new default with one toggle.
+- **Theme, motion, RTL & i18n ready** — runs inside `omarchy-shell` (no second Quickshell process), respects `omarchy toggle animations`, follows live theme colors, corners, and fonts, and loads translations from `i18n/`.
 - **Clean & private** — zero network requests, no install scripts, all temporary captures live in a `0700` temp directory deleted automatically on close.
 
 ## Dependencies
@@ -22,7 +23,7 @@ All dependencies are included in a standard Omarchy installation (`omarchy-base.
 - `grim` — screen capture
 - `imagemagick` (`magick`) — lossless native-resolution PNG cropping
 - `wl-clipboard` (`wl-copy`) — copying PNG images to the Wayland clipboard
-- `xdg-user-dir` *(optional)* — resolves your default `Pictures` folder when `OMARCHY_SCREENSHOT_DIR` is not set
+- `xdg-user-dir` *(optional)* — resolves your XDG `Pictures`, `Downloads`, `Documents`, and `Desktop` quick-place folders
 
 ## Installation
 
@@ -49,7 +50,7 @@ omarchy plugin enable io.github.yanntalhouarne.omarchy-snippet --section right
 | Action | Behavior |
 | --- | --- |
 | **Left-click** | Start a region snip on that monitor (or dismiss if already open) |
-| **Right-click** | Open the mode menu (Region, Fullscreen, Delay 3s, Delay 5s) |
+| **Right-click** | Open capture modes (Region, Fullscreen, Delay 3s, Delay 5s), live toggle options, and the default save folder picker |
 | **Middle-click** | Start an immediate fullscreen snip |
 
 ### Preview & selection shortcuts
@@ -58,17 +59,18 @@ omarchy plugin enable io.github.yanntalhouarne.omarchy-snippet --section right
 | --- | --- |
 | **Right-click image** | Open context menu (Copy, Save, Save as…, Adjust crop, New, Fullscreen, Close) |
 | `Ctrl+C` | Copy snippet PNG to clipboard |
-| `Ctrl+S` | Quick save to your Screenshots folder |
-| `Ctrl+Shift+S` | Open inline Save as… bar |
+| `Ctrl+S` | Quick save to your default save folder |
+| `Ctrl+Shift+S` | Open inline Save as… drawer with folder browser |
 | `R` | Adjust crop handles on the current frozen screenshot |
+| `Arrow` / `Shift+Arrow` | Nudge selection by 1 px / 10 px while adjusting crop |
 | `N` | Take a new region snip |
 | `F` | Take a fullscreen snip |
-| `Enter` | Confirm crop (while adjusting) / confirm Save as |
+| `Enter` | Confirm crop (while adjusting) / confirm Save as / save default folder |
 | `Esc` | Close menu / Save as bar / cancel & dismiss |
 
 ### Optional Hyprland keybindings
 
-Bind any shortcut in `~/.config/hypr/bindings.conf` using `omarchy-shell shell summon`:
+Hotkey summons automatically inherit the options and default save folder saved from the bar menu:
 
 ```conf
 # Instant region snip
@@ -83,7 +85,7 @@ bindd = SUPER CTRL, S, Snippet delayed, exec, omarchy-shell shell summon io.gith
 
 ## Configuration
 
-Optional per-widget settings in `~/.config/omarchy/shell.json` under your bar layout entry for `io.github.yanntalhouarne.omarchy-snippet`:
+Every option can be toggled right from the bar icon's right-click menu (and the default save folder can be picked graphically from either the bar menu or the preview card). Settings are stored directly on the widget's inline entry in `~/.config/omarchy/shell.json`:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -93,16 +95,16 @@ Optional per-widget settings in `~/.config/omarchy/shell.json` under your bar la
 | `includeCursor` | `boolean` | `false` | Include the mouse cursor in captures (`grim -c`). |
 | `notifyOnAction` | `boolean` | `true` | Show a transient notification on copy or save. |
 
-Example inline entry:
+Example inline entry inside `bar.layout.right` in `~/.config/omarchy/shell.json`:
 
 ```json
 {
   "id": "io.github.yanntalhouarne.omarchy-snippet",
-  "settings": {
-    "closeAfterCopy": false,
-    "notifyOnAction": true,
-    "saveDir": "~/Pictures/Screenshots"
-  }
+  "saveDir": "~/Pictures/Screenshots",
+  "closeAfterCopy": false,
+  "closeAfterSave": false,
+  "includeCursor": false,
+  "notifyOnAction": true
 }
 ```
 

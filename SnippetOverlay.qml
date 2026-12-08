@@ -8,8 +8,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "SnippetModel.js" as Model
 
-// Fullscreen screen-freeze region selector + Windows Snipping Tool style
-// preview overlay with instant right-click Copy / Save / Save As.
+// Fullscreen screen-freeze region selector, Windows Snipping Tool style
+// preview overlay with right-click Copy / Save / Save As + graphical folder
+// browser, and standalone default save folder picker.
 Item {
   id: root
 
@@ -24,24 +25,27 @@ Item {
   readonly property string homeDir: String(Quickshell.env("HOME") || "")
   readonly property string envScreenshotDir: String(Quickshell.env("OMARCHY_SCREENSHOT_DIR") || "")
 
-  // "idle" | "countdown" | "capturing" | "selecting" | "preview"
+  // "idle" | "countdown" | "capturing" | "selecting" | "preview" | "chooseFolder"
   property string phase: "idle"
   property string captureMode: "region"
   property int countdownRemaining: 0
   property bool adjustMode: false
 
-  // Validated runtime options (seeded from summon payload / shell.json settings)
+  // Validated runtime options (loaded from shell.json barConfig, overridden by payload)
   property string configuredSaveDir: ""
-  property string xdgPicturesDir: ""
+  property var xdgDirs: ({ pictures: "", downloads: "", documents: "", desktop: "" })
+  property bool xdgResolved: false
   property bool closeAfterCopy: false
   property bool closeAfterSave: false
   property bool includeCursor: false
   property bool notifyOnAction: true
 
   readonly property string defaultSaveDir: Model.resolveDefaultSaveDir(
-    configuredSaveDir, envScreenshotDir, xdgPicturesDir, homeDir)
+    configuredSaveDir, envScreenshotDir, xdgDirs.pictures || "", homeDir)
+  readonly property string systemDefaultSaveDir: Model.resolveDefaultSaveDir(
+    "", envScreenshotDir, xdgDirs.pictures || "", homeDir)
 
-  // Target screen / monitor pinned for the active capture session
+  // Target screen / monitor pinned for the active session
   property string requestedScreenName: ""
   property var captureScreen: null
   property string captureOutputName: ""
@@ -61,6 +65,8 @@ Item {
   property string pendingSaveAsDir: ""
   property string pendingSaveAsPath: ""
   property string pendingSaveAsName: ""
+  property bool pendingSaveAsOverwrite: false
+  property bool pendingSaveAsSetDefault: false
   property bool busyAction: false
 
   // Logical selection rectangle inside the fullscreen overlay window
@@ -70,10 +76,16 @@ Item {
   property real selH: 0
   property bool hasSelection: false
   property bool isDragging: false
+  property bool tooSmallHint: false
   property string activeHandle: "" // "" | "new" | "move" | "nw"|"n"|"ne"|"e"|"se"|"s"|"sw"|"w"
   property real dragAnchorX: 0
   property real dragAnchorY: 0
   property var dragStartRect: ({ x: 0, y: 0, width: 0, height: 0 })
+
+  // Pointer coordinates for subtle alignment crosshair guides before dragging
+  property real hoverX: -1
+  property real hoverY: -1
+  property bool pointerInside: false
 
   // Pixel crop rectangle inside captureImagePath
   property int cropX: 0
@@ -87,14 +99,24 @@ Item {
   property real menuClickY: 0
   property int menuHighlight: -1
   property bool saveAsOpen: false
+  property bool folderBrowserOpen: false
+  property bool saveAsSetDefault: false
   property string saveAsError: ""
+  property string saveAsConflictPath: ""
   property string statusMessage: ""
   property string statusTone: "idle" // "idle" | "success" | "error"
   property bool justCopied: false
   property bool justSaved: false
 
+  // Standalone folder chooser state
+  property string chooserPath: ""
+
+  // Guard flag preventing folderField <-> FolderPicker update ping-pong
+  property bool _syncingFolderField: false
+
   // Capture generation counter guards against stale async callbacks
   property int sessionToken: 0
+  readonly property var i18nStrings: strings
 
   Commons.Translations {
     id: strings
@@ -104,6 +126,7 @@ Item {
   // ------------------------------------------------------------------ public API
 
   function open(payloadJson) {
+    _loadSavedInlineSettings()
     var opts = Model.parsePayload(payloadJson)
     if (opts.hasSaveDir) root.configuredSaveDir = opts.saveDir
     if (opts.hasCloseAfterCopy) root.closeAfterCopy = opts.closeAfterCopy
@@ -115,8 +138,13 @@ Item {
     root.opened = true
     root.sessionToken += 1
     _resetInteractiveUi()
-    _resolveXdgPicturesDir()
-    _beginCaptureFlow(opts.mode, opts.delay)
+    _resolveXdgDirs()
+
+    if (opts.mode === "chooseFolder") {
+      _beginChooseFolderFlow()
+    } else {
+      _beginCaptureFlow(opts.mode, opts.delay)
+    }
   }
 
   function close() {
@@ -154,21 +182,57 @@ Item {
 
   // ------------------------------------------------------------------ helpers
 
+  function _loadSavedInlineSettings() {
+    var barCfg = root.shell ? root.shell.barConfig : null
+    var saved = Model.extractEntrySettings(barCfg, root.pluginId)
+    root.configuredSaveDir = typeof saved.saveDir === "string"
+      ? Model.sanitizeDirectoryPath(saved.saveDir, root.homeDir)
+      : ""
+    root.closeAfterCopy = saved.closeAfterCopy === true
+    root.closeAfterSave = saved.closeAfterSave === true
+    root.includeCursor = saved.includeCursor === true
+    root.notifyOnAction = saved.notifyOnAction !== false
+  }
+
+  function persistDefaultSaveDir(absolutePath) {
+    var clean = absolutePath ? Model.sanitizeDirectoryPath(absolutePath, root.homeDir) : ""
+    var stored = clean ? Model.displayPath(clean, root.homeDir) : ""
+    root.configuredSaveDir = clean
+    if (root.shell && typeof root.shell.updateEntryInline === "function") {
+      var current = Model.extractEntrySettings(root.shell.barConfig, root.pluginId)
+      var next = Model.mergeInlineSettings(current, {
+        saveDir: stored,
+        closeAfterCopy: root.closeAfterCopy,
+        closeAfterSave: root.closeAfterSave,
+        includeCursor: root.includeCursor,
+        notifyOnAction: root.notifyOnAction
+      })
+      root.shell.updateEntryInline(root.pluginId, next)
+    }
+  }
+
   function _resetInteractiveUi() {
     root.menuVisible = false
     root.menuHighlight = -1
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
+    root.saveAsSetDefault = false
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
     root.statusMessage = ""
     root.statusTone = "idle"
     root.justCopied = false
     root.justSaved = false
     root.busyAction = false
     root.pendingAction = ""
+    root.pendingSaveAsOverwrite = false
+    root.pendingSaveAsSetDefault = false
     root.isDragging = false
+    root.tooSmallHint = false
     root.activeHandle = ""
     root.adjustMode = false
     root.hasSelection = false
+    root.pointerInside = false
     root.selX = 0
     root.selY = 0
     root.selW = 0
@@ -179,6 +243,7 @@ Item {
     countdownTimer.stop()
     captureDelayTimer.stop()
     feedbackTimer.stop()
+    tooSmallTimer.stop()
     autoCloseTimer.stop()
     if (grimProc.running) grimProc.running = false
     if (cropProc.running) cropProc.running = false
@@ -224,9 +289,47 @@ Item {
     return null
   }
 
-  function _resolveXdgPicturesDir() {
-    if (root.xdgPicturesDir || xdgProc.running) return
+  function _resolveXdgDirs() {
+    if (root.xdgResolved || xdgProc.running) return
+    xdgProc.collected = []
     xdgProc.running = true
+  }
+
+  function _beginChooseFolderFlow() {
+    var screenObj = _pickTargetScreen()
+    if (!screenObj) {
+      _notifyError(strings.t("error.noScreen"))
+      dismiss()
+      return
+    }
+    root.captureScreen = screenObj
+    root.captureOutputName = Model.sanitizeOutputName(screenObj.name)
+    root.chooserPath = root.defaultSaveDir || root.homeDir || "/"
+    root.phase = "chooseFolder"
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function confirmStandaloneFolder() {
+    var clean = Model.sanitizeDirectoryPath(root.chooserPath, root.homeDir)
+    if (!clean) return
+    persistDefaultSaveDir(clean)
+    var pretty = Model.displayPath(clean, root.homeDir)
+    _sendNotification(
+      strings.t("notify.folderTitle"),
+      strings.t("notify.folderBody").arg(pretty)
+    )
+    dismiss()
+  }
+
+  function resetStandaloneFolder() {
+    persistDefaultSaveDir("")
+    root.chooserPath = root.systemDefaultSaveDir || root.homeDir || "/"
+    var pretty = Model.displayPath(root.chooserPath, root.homeDir)
+    _sendNotification(
+      strings.t("notify.folderTitle"),
+      strings.t("notify.folderBody").arg(pretty)
+    )
+    dismiss()
   }
 
   function _beginCaptureFlow(mode, delaySec) {
@@ -275,7 +378,6 @@ Item {
     root.captureSeq += 1
     var nextPath = root.tempDir + "/capture-" + String(root.captureSeq) + ".png"
 
-    // Drop previous capture artifacts once superseded so temp usage stays tiny.
     if (prevCapture && prevCapture !== nextPath)
       Quickshell.execDetached(["rm", "-f", "--", prevCapture])
     if (prevCrop)
@@ -344,6 +446,18 @@ Item {
     root.cropH = mapped.height
   }
 
+  function _nudgeSelection(dx, dy) {
+    if (!root.hasSelection || selectLayer.width <= 0 || selectLayer.height <= 0) return
+    var next = Model.adjustRect(
+      { x: root.selX, y: root.selY, width: root.selW, height: root.selH },
+      "move", dx, dy, selectLayer.width, selectLayer.height)
+    root.selX = next.x
+    root.selY = next.y
+    root.selW = next.width
+    root.selH = next.height
+    _updatePixelCropFromSelection()
+  }
+
   function _currentCropKey() {
     return String(root.captureSeq) + ":"
       + String(root.cropX) + "," + String(root.cropY) + ","
@@ -357,10 +471,13 @@ Item {
     root.menuVisible = false
     root.menuHighlight = -1
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
     root.statusMessage = ""
     root.statusTone = "idle"
     root.adjustMode = false
+    root.tooSmallHint = false
     root.phase = "preview"
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -382,10 +499,13 @@ Item {
     root.menuVisible = false
     root.menuHighlight = -1
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
     root.statusMessage = ""
     root.statusTone = "idle"
     root.adjustMode = false
+    root.tooSmallHint = false
     root.phase = "preview"
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -395,8 +515,9 @@ Item {
     root.menuVisible = false
     root.menuHighlight = -1
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
     root.saveAsError = ""
-    // Re-sync logical selection from current pixel crop in case window resized.
+    root.saveAsConflictPath = ""
     if (overlay.width > 0 && overlay.height > 0 && root.cropW > 0 && root.cropH > 0) {
       root.selX = root.cropX * (overlay.width / root.imagePixelW)
       root.selY = root.cropY * (overlay.height / root.imagePixelH)
@@ -413,8 +534,9 @@ Item {
     root.menuVisible = false
     root.menuHighlight = -1
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
     root.saveAsError = ""
-    // Update screen selection to whichever monitor currently holds focus if none requested.
+    root.saveAsConflictPath = ""
     root.requestedScreenName = ""
     _beginCaptureFlow(mode || "region", 0)
   }
@@ -432,15 +554,22 @@ Item {
     root.menuHighlight = -1
   }
 
-  function openSaveAs() {
+  function openSaveAs(expandBrowser) {
     closeContextMenu()
     if (root.phase === "selecting") {
       if (!Model.isUsableSelection({ width: root.selW, height: root.selH })) return
       _enterPreviewFromSelection()
     }
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
+    root.saveAsSetDefault = false
+    var targetDir = root.defaultSaveDir || root.homeDir || "/"
     filenameField.text = Model.defaultFilename(new Date())
-    folderField.text = Model.displayPath(root.defaultSaveDir, root.homeDir)
+    root._syncingFolderField = true
+    folderField.text = Model.displayPath(targetDir, root.homeDir)
+    saveAsFolderPicker.currentPath = targetDir
+    root._syncingFolderField = false
+    root.folderBrowserOpen = expandBrowser === true
     root.saveAsOpen = true
     Qt.callLater(function() {
       filenameField.forceActiveFocus()
@@ -452,7 +581,10 @@ Item {
 
   function closeSaveAs() {
     root.saveAsOpen = false
+    root.folderBrowserOpen = false
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
+    saveAsFolderPicker.closeNewFolder()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -472,24 +604,29 @@ Item {
     _prepareCropThen("save")
   }
 
-  function submitSaveAs() {
+  function submitSaveAs(allowOverwrite) {
     if (root.busyAction) return
     var cleanName = Model.sanitizeFilename(filenameField.text)
     if (!cleanName) {
+      root.saveAsConflictPath = ""
       root.saveAsError = strings.t("saveAs.invalidName")
       filenameField.forceActiveFocus()
       return
     }
     var cleanDir = Model.sanitizeDirectoryPath(folderField.text, root.homeDir)
     if (!cleanDir) {
+      root.saveAsConflictPath = ""
       root.saveAsError = strings.t("saveAs.invalidFolder")
       folderField.forceActiveFocus()
       return
     }
     root.saveAsError = ""
+    root.saveAsConflictPath = ""
     root.pendingSaveAsDir = cleanDir
     root.pendingSaveAsName = cleanName
-    root.pendingSaveAsPath = (cleanDir === "/" ? "" : cleanDir) + "/" + cleanName
+    root.pendingSaveAsPath = Model.joinPath(cleanDir, cleanName)
+    root.pendingSaveAsOverwrite = allowOverwrite === true
+    root.pendingSaveAsSetDefault = root.saveAsSetDefault
     _prepareCropThen("saveAs")
   }
 
@@ -556,7 +693,9 @@ Item {
       var filename = Model.defaultFilename(new Date())
       var stem = filename.replace(/\.png$/i, "")
       saveProc.isSaveAs = false
+      saveProc.setDefaultDir = false
       saveProc.targetDir = dir
+      saveProc.requestedName = filename
       saveProc.capturedPath = ""
       saveProc.token = root.sessionToken
       saveProc.command = [
@@ -567,12 +706,17 @@ Item {
       saveProc.running = true
     } else if (action === "saveAs") {
       saveProc.isSaveAs = true
+      saveProc.setDefaultDir = root.pendingSaveAsSetDefault
       saveProc.targetDir = root.pendingSaveAsDir
+      saveProc.requestedName = root.pendingSaveAsName
       saveProc.capturedPath = root.pendingSaveAsPath
       saveProc.token = root.sessionToken
+      var saveAsScript = root.pendingSaveAsOverwrite
+        ? 'set -euo pipefail; mkdir -p -- "$2"; tmp=$(mktemp -- "$2/.omarchy-snippet.XXXXXX"); trap \'rm -f -- "$tmp"\' EXIT; cp -- "$1" "$tmp"; chmod 0644 -- "$tmp"; mv -f -- "$tmp" "$3"; printf "%s\\n" "$3"'
+        : 'set -euo pipefail; mkdir -p -- "$2"; if [[ -e "$3" ]]; then exit 17; fi; tmp=$(mktemp -- "$2/.omarchy-snippet.XXXXXX"); trap \'rm -f -- "$tmp"\' EXIT; cp -- "$1" "$tmp"; chmod 0644 -- "$tmp"; mv -n -- "$tmp" "$3"; if [[ -e "$tmp" ]]; then exit 17; fi; printf "%s\\n" "$3"'
       saveProc.command = [
         "bash", "-c",
-        'set -euo pipefail; mkdir -p -- "$2"; if [[ -e "$3" ]]; then exit 17; fi; tmp=$(mktemp -- "$2/.omarchy-snippet.XXXXXX"); trap \'rm -f -- "$tmp"\' EXIT; cp -- "$1" "$tmp"; chmod 0644 -- "$tmp"; mv -n -- "$tmp" "$3"; if [[ -e "$tmp" ]]; then exit 17; fi; printf "%s\\n" "$3"',
+        saveAsScript,
         "_", pngPath, root.pendingSaveAsDir, root.pendingSaveAsPath
       ]
       saveProc.running = true
@@ -664,7 +808,7 @@ Item {
     closeContextMenu()
     if (actionId === "copy") requestCopy()
     else if (actionId === "save") requestQuickSave()
-    else if (actionId === "saveAs") openSaveAs()
+    else if (actionId === "saveAs") openSaveAs(false)
     else if (actionId === "recrop") enterRecrop()
     else if (actionId === "done") _enterPreviewFromSelection()
     else if (actionId === "newSnip") startNewCapture("region")
@@ -714,6 +858,14 @@ Item {
   }
 
   Timer {
+    id: tooSmallTimer
+    interval: 1800
+    repeat: false
+    running: false
+    onTriggered: root.tooSmallHint = false
+  }
+
+  Timer {
     id: autoCloseTimer
     interval: 220
     repeat: false
@@ -721,14 +873,28 @@ Item {
     onTriggered: root.dismiss()
   }
 
+  // Resolve standard XDG folders once per overlay instance for quick-place chips.
   Process {
     id: xdgProc
-    command: ["xdg-user-dir", "PICTURES"]
+    property var collected: []
+    command: [
+      "bash", "-c",
+      'for k in PICTURES DOWNLOAD DOCUMENTS DESKTOP; do xdg-user-dir "$k" 2>/dev/null || echo ""; done'
+    ]
     stdout: SplitParser {
       onRead: function(line) {
-        var dir = Model.sanitizeDirectoryPath(line, root.homeDir)
-        if (dir) root.xdgPicturesDir = dir
+        xdgProc.collected.push(line)
       }
+    }
+    onExited: function() {
+      var list = xdgProc.collected || []
+      root.xdgDirs = {
+        pictures: Model.sanitizeDirectoryPath(list[0] || "", root.homeDir),
+        downloads: Model.sanitizeDirectoryPath(list[1] || "", root.homeDir),
+        documents: Model.sanitizeDirectoryPath(list[2] || "", root.homeDir),
+        desktop: Model.sanitizeDirectoryPath(list[3] || "", root.homeDir)
+      }
+      root.xdgResolved = true
     }
   }
 
@@ -801,15 +967,14 @@ Item {
       }
       var wStr = Commons.I18n.formatNumber(root.cropW)
       var hStr = Commons.I18n.formatNumber(root.cropH)
+      if (root.phase === "selecting") {
+        root._enterPreviewFromSelection()
+      }
       root._setSuccessStatus(strings.t("status.copied").arg(wStr).arg(hStr), "copy")
       root._sendNotification(
         strings.t("notify.copiedTitle"),
         strings.t("notify.copiedBody").arg(wStr).arg(hStr)
       )
-      if (root.phase === "selecting") {
-        root._enterPreviewFromSelection()
-        root._setSuccessStatus(strings.t("status.copied").arg(wStr).arg(hStr), "copy")
-      }
       if (root.closeAfterCopy) autoCloseTimer.restart()
     }
   }
@@ -817,7 +982,9 @@ Item {
   Process {
     id: saveProc
     property bool isSaveAs: false
+    property bool setDefaultDir: false
     property string targetDir: ""
+    property string requestedName: ""
     property string capturedPath: ""
     property int token: 0
     stdout: SplitParser {
@@ -831,7 +998,9 @@ Item {
       if (code === 17 && isSaveAs) {
         root.busyAction = false
         root.pendingAction = ""
-        root.saveAsError = strings.t("saveAs.exists")
+        root.pendingSaveAsOverwrite = false
+        root.saveAsConflictPath = capturedPath
+        root.saveAsError = strings.t("saveAs.exists").arg(Model.sanitizePlainText(requestedName, 120))
         filenameField.forceActiveFocus()
         return
       }
@@ -841,17 +1010,26 @@ Item {
         if (isSaveAs) {
           root.busyAction = false
           root.pendingAction = ""
+          root.pendingSaveAsOverwrite = false
+          root.saveAsConflictPath = ""
           root.saveAsError = msg
         } else {
           root._setErrorStatus(msg)
         }
         return
       }
+      if (isSaveAs && setDefaultDir && targetDir) {
+        root.persistDefaultSaveDir(targetDir)
+      }
       var name = Model.sanitizePlainText(Model.basename(capturedPath), 120)
       var pretty = Model.displayPath(capturedPath, root.homeDir)
       if (isSaveAs) {
         root.saveAsOpen = false
+        root.folderBrowserOpen = false
         root.saveAsError = ""
+        root.saveAsConflictPath = ""
+        root.pendingSaveAsOverwrite = false
+        root.pendingSaveAsSetDefault = false
         Qt.callLater(function() { keyCatcher.forceActiveFocus() })
       }
       if (root.phase === "selecting") {
@@ -866,8 +1044,7 @@ Item {
     }
   }
 
-  // Hidden probe Image keeps loading reliable even while the overlay surface is
-  // still hidden during `phase === "capturing"`.
+  // Hidden probe Image loads the captured PNG while the overlay is still hidden.
   Image {
     id: frozenImage
     visible: false
@@ -897,7 +1074,7 @@ Item {
     WlrLayershell.namespace: "omarchy-snippet-countdown"
     anchors { top: true }
     // qmllint disable unresolved-type
-    margins.top: Commons.Style.bar.sizeHorizontal + Commons.Style.gapsOut * 2
+    margins.top: Commons.Style.bar.sizeHorizontal + Commons.Style.gapsOut * 3
     // qmllint enable unresolved-type
     implicitWidth: countdownCard.implicitWidth
     implicitHeight: countdownCard.implicitHeight
@@ -960,7 +1137,8 @@ Item {
 
   PanelWindow {
     id: overlay
-    visible: (root.phase === "selecting" || root.phase === "preview") && !!root.captureScreen
+    visible: (root.phase === "selecting" || root.phase === "preview" || root.phase === "chooseFolder")
+      && !!root.captureScreen
     screen: root.captureScreen
     color: "transparent"
     anchors { top: true; left: true; bottom: true; right: true }
@@ -976,21 +1154,34 @@ Item {
     // Frozen monitor snapshot rendered at exact physical coordinates (never mirrored).
     Image {
       id: backdropImage
+      visible: root.phase === "selecting" || root.phase === "preview"
       anchors.fill: parent
       cache: false
       asynchronous: false
       smooth: true
       fillMode: Image.Stretch
-      source: root.captureImageUrl
+      source: visible ? root.captureImageUrl : ""
     }
 
-    // Central keyboard handler when Save As inputs do not hold focus.
+    // Central keyboard handler when inline text fields do not hold focus.
     Item {
       id: keyCatcher
       anchors.fill: parent
-      focus: !root.saveAsOpen
+      focus: !root.saveAsOpen && !standaloneFolderPicker.newFolderOpen
 
       Keys.onPressed: function(event) {
+        if (root.phase === "chooseFolder") {
+          if (event.key === Qt.Key_Escape) {
+            if (standaloneFolderPicker.newFolderOpen) standaloneFolderPicker.closeNewFolder()
+            else root.dismiss()
+            event.accepted = true
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            root.confirmStandaloneFolder()
+            event.accepted = true
+          }
+          return
+        }
+
         if (root.saveAsOpen) return
 
         var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
@@ -1028,6 +1219,13 @@ Item {
           }
           event.accepted = true
         } else if (root.phase === "selecting") {
+          if (root.adjustMode && root.hasSelection) {
+            var step = shift ? 10 : 1
+            if (event.key === Qt.Key_Left)  { root._nudgeSelection(-step, 0); event.accepted = true; return }
+            if (event.key === Qt.Key_Right) { root._nudgeSelection(step, 0);  event.accepted = true; return }
+            if (event.key === Qt.Key_Up)    { root._nudgeSelection(0, -step); event.accepted = true; return }
+            if (event.key === Qt.Key_Down)  { root._nudgeSelection(0, step);  event.accepted = true; return }
+          }
           if (event.key === Qt.Key_F && !ctrl) {
             root._enterFullscreenFromCurrentCapture()
             event.accepted = true
@@ -1039,7 +1237,7 @@ Item {
             root.requestCopy()
             event.accepted = true
           } else if (ctrl && shift && event.key === Qt.Key_S && root.hasSelection) {
-            root.openSaveAs()
+            root.openSaveAs(false)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_S && root.hasSelection) {
             root.requestQuickSave()
@@ -1053,7 +1251,7 @@ Item {
             root.requestCopy()
             event.accepted = true
           } else if (ctrl && shift && event.key === Qt.Key_S) {
-            root.openSaveAs()
+            root.openSaveAs(false)
             event.accepted = true
           } else if (ctrl && event.key === Qt.Key_S) {
             root.requestQuickSave()
@@ -1081,6 +1279,7 @@ Item {
 
       readonly property color scrimColor: Qt.rgba(0, 0, 0, 0.45)
       readonly property bool showCutout: root.hasSelection && root.selW > 0 && root.selH > 0
+      readonly property bool showGuides: root.pointerInside && !root.isDragging && !root.adjustMode && !showCutout
 
       // Full scrim when no box has been started yet
       Rectangle {
@@ -1119,6 +1318,24 @@ Item {
         color: selectLayer.scrimColor
       }
 
+      // Whisper-quiet crosshair alignment guides before dragging begins
+      Rectangle {
+        visible: selectLayer.showGuides
+        x: 0
+        y: Math.round(root.hoverY)
+        width: parent.width
+        height: 1
+        color: Commons.Util.alpha(Commons.Color.foreground, 0.22)
+      }
+      Rectangle {
+        visible: selectLayer.showGuides
+        x: Math.round(root.hoverX)
+        y: 0
+        width: 1
+        height: parent.height
+        color: Commons.Util.alpha(Commons.Color.foreground, 0.22)
+      }
+
       // Fullscreen drag surface for starting a new region selection
       MouseArea {
         id: dragSurface
@@ -1127,7 +1344,12 @@ Item {
         cursorShape: Qt.CrossCursor
         hoverEnabled: true
 
+        onEntered: root.pointerInside = true
+        onExited: root.pointerInside = false
+
         onPressed: function(mouse) {
+          root.hoverX = mouse.x
+          root.hoverY = mouse.y
           if (root.menuVisible) {
             root.closeContextMenu()
             return
@@ -1140,6 +1362,8 @@ Item {
             }
             return
           }
+          root.tooSmallHint = false
+          tooSmallTimer.stop()
           root.activeHandle = "new"
           root.isDragging = true
           root.dragAnchorX = mouse.x
@@ -1152,6 +1376,9 @@ Item {
         }
 
         onPositionChanged: function(mouse) {
+          root.hoverX = mouse.x
+          root.hoverY = mouse.y
+          root.pointerInside = true
           if (!root.isDragging || root.activeHandle !== "new") return
           var r = Model.normalizeRect(
             root.dragAnchorX, root.dragAnchorY, mouse.x, mouse.y,
@@ -1179,6 +1406,8 @@ Item {
             root.hasSelection = false
             root.selW = 0
             root.selH = 0
+            root.tooSmallHint = true
+            tooSmallTimer.restart()
           }
         }
       }
@@ -1374,7 +1603,6 @@ Item {
           implicitWidth: modeButtons.implicitWidth + contentLeftInset + contentRightInset
           implicitHeight: modeButtons.implicitHeight + contentTopInset + contentBottomInset
 
-          // Prevent stray clicks on the pill from starting a drag underneath
           MouseArea { anchors.fill: parent; onPressed: function(e) { e.accepted = true } }
 
           Row {
@@ -1458,15 +1686,22 @@ Item {
           width: selectHintText.implicitWidth + Commons.Style.spacing.xl * 2
           height: selectHintText.implicitHeight + Commons.Style.spacing.xs * 2
           radius: Commons.Style.cornerRadius
-          color: Commons.Util.alpha(Commons.Color.popups.background, 0.88)
+          color: Commons.Util.alpha(Commons.Color.popups.background, 0.90)
+          border.width: root.tooSmallHint ? 1 : 0
+          border.color: Commons.Color.accent
 
           PlainText {
             id: selectHintText
             anchors.centerIn: parent
-            text: root.adjustMode ? strings.t("select.adjustHint") : strings.t("select.hint")
-            color: Commons.Util.alpha(Commons.Color.popups.text, 0.84)
+            text: root.adjustMode
+              ? strings.t("select.adjustHint")
+              : (root.tooSmallHint ? strings.t("select.tooSmallHint") : strings.t("select.hint"))
+            color: root.tooSmallHint
+              ? Commons.Color.accent
+              : Commons.Util.alpha(Commons.Color.popups.text, 0.84)
             font.family: Commons.Style.font.family
             font.pixelSize: Commons.Style.font.caption
+            font.bold: root.tooSmallHint
           }
         }
       }
@@ -1479,7 +1714,6 @@ Item {
       anchors.fill: parent
       visible: root.phase === "preview"
 
-      // Dimmed backdrop behind the centered Snipping Tool preview card
       Rectangle {
         anchors.fill: parent
         color: Commons.Color.menu.scrim
@@ -1499,6 +1733,7 @@ Item {
         }
       }
 
+      readonly property real displayScale: Math.max(1, overlay.devicePixelRatio || 1)
       readonly property int chromeExtraW: Commons.Style.spacing.panelPadding * 2 + Commons.Style.space(28)
       readonly property int chromeExtraH: toolbarRow.implicitHeight
         + statusRow.implicitHeight
@@ -1506,15 +1741,17 @@ Item {
         + Commons.Style.spacing.panelPadding * 2
         + Commons.Style.spacing.lg * 3
         + Commons.Style.space(28)
-      readonly property real displayScale: Math.max(1, overlay.devicePixelRatio || 1)
       readonly property int minCardW: Math.max(
-        Commons.Style.space(580),
+        Commons.Style.space(root.saveAsOpen ? 760 : 580),
         Math.ceil(toolbarLeftRow.implicitWidth + toolbarButtonsRow.implicitWidth + Commons.Style.space(48) + Commons.Style.spacing.xxl * 2))
+      readonly property int minCardH: root.folderBrowserOpen
+        ? Commons.Style.space(520)
+        : (root.saveAsOpen ? Commons.Style.space(360) : Commons.Style.space(280))
       readonly property var cardSize: Model.computePreviewCardSize(
         Math.round(root.cropW / displayScale), Math.round(root.cropH / displayScale),
         overlay.width, overlay.height,
         chromeExtraW, chromeExtraH,
-        minCardW, Commons.Style.space(280))
+        minCardW, minCardH)
 
       BorderSurface {
         id: previewCard
@@ -1530,7 +1767,6 @@ Item {
         LayoutMirroring.enabled: Commons.I18n.rightToLeft
         LayoutMirroring.childrenInherit: true
 
-        // Soft Omarchy-native entrance when transitioning from selecting -> preview
         property real reveal: root.phase === "preview" ? 1 : 0
         Behavior on reveal {
           NumberAnimation {
@@ -1665,7 +1901,7 @@ Item {
                 horizontalPadding: Commons.Style.spacing.lg
                 onClicked: {
                   if (root.saveAsOpen) root.closeSaveAs()
-                  else root.openSaveAs()
+                  else root.openSaveAs(false)
                 }
               }
 
@@ -1679,14 +1915,14 @@ Item {
             }
           }
 
-          // ---- Optional inline Save As bar
+          // ---- Optional inline Save As drawer with graphical FolderPicker
           Rectangle {
             id: saveAsBox
             visible: root.saveAsOpen
             Layout.fillWidth: true
             implicitHeight: saveAsCol.implicitHeight + Commons.Style.spacing.lg * 2
             radius: Commons.Style.cornerRadius
-            color: Commons.Util.alpha(Commons.Color.popups.text, 0.05)
+            color: Commons.Util.alpha(Commons.Color.popups.text, 0.04)
             border.width: 1
             border.color: Commons.Util.alpha(Commons.Color.popups.text, 0.16)
 
@@ -1702,7 +1938,9 @@ Item {
 
                 ColumnLayout {
                   Layout.fillWidth: true
-                  Layout.preferredWidth: 2
+                  Layout.preferredWidth: 5
+                  Layout.minimumWidth: Commons.Style.space(220)
+                  Layout.alignment: Qt.AlignBottom
                   spacing: Commons.Style.spacing.xs
 
                   PlainText {
@@ -1715,17 +1953,24 @@ Item {
                   TextField {
                     id: filenameField
                     Layout.fillWidth: true
+                    Layout.preferredHeight: Math.max(implicitHeight, browseBtn.implicitHeight)
                     foreground: Commons.Color.popups.text
                     placeholderText: strings.t("saveAs.filenamePlaceholder")
                     verticalPadding: Commons.Style.spacing.sm
-                    onAccepted: root.submitSaveAs()
+                    onTextEdited: {
+                      root.saveAsError = ""
+                      root.saveAsConflictPath = ""
+                    }
+                    onAccepted: root.submitSaveAs(false)
                     Keys.onEscapePressed: root.closeSaveAs()
                   }
                 }
 
                 ColumnLayout {
                   Layout.fillWidth: true
-                  Layout.preferredWidth: 3
+                  Layout.preferredWidth: 6
+                  Layout.minimumWidth: Commons.Style.space(180)
+                  Layout.alignment: Qt.AlignBottom
                   spacing: Commons.Style.spacing.xs
 
                   PlainText {
@@ -1735,14 +1980,41 @@ Item {
                     font.pixelSize: Commons.Style.font.caption
                   }
 
-                  TextField {
-                    id: folderField
+                  RowLayout {
                     Layout.fillWidth: true
-                    foreground: Commons.Color.popups.text
-                    placeholderText: strings.t("saveAs.folderPlaceholder")
-                    verticalPadding: Commons.Style.spacing.sm
-                    onAccepted: root.submitSaveAs()
-                    Keys.onEscapePressed: root.closeSaveAs()
+                    spacing: Commons.Style.spacing.xs
+
+                    TextField {
+                      id: folderField
+                      Layout.fillWidth: true
+                      Layout.preferredHeight: Math.max(implicitHeight, browseBtn.implicitHeight)
+                      foreground: Commons.Color.popups.text
+                      placeholderText: strings.t("saveAs.folderPlaceholder")
+                      verticalPadding: Commons.Style.spacing.sm
+                      onTextEdited: {
+                        root.saveAsError = ""
+                        root.saveAsConflictPath = ""
+                        if (root._syncingFolderField) return
+                        var typed = Model.sanitizeDirectoryPath(text, root.homeDir)
+                        if (typed) saveAsFolderPicker.currentPath = typed
+                      }
+                      onAccepted: root.submitSaveAs(false)
+                      Keys.onEscapePressed: root.closeSaveAs()
+                    }
+
+                    Button {
+                      id: browseBtn
+                      iconText: "󰉖"
+                      text: strings.t("saveAs.browse")
+                      selected: root.folderBrowserOpen
+                      bordered: !root.folderBrowserOpen
+                      tooltipText: Model.neutralizeMarkup(strings.t("saveAs.browseTooltip"))
+                      onClicked: {
+                        var typed = Model.sanitizeDirectoryPath(folderField.text, root.homeDir)
+                        if (typed) saveAsFolderPicker.currentPath = typed
+                        root.folderBrowserOpen = !root.folderBrowserOpen
+                      }
+                    }
                   }
                 }
 
@@ -1756,7 +2028,7 @@ Item {
                     bordered: true
                     selected: true
                     enabled: !root.busyAction
-                    onClicked: root.submitSaveAs()
+                    onClicked: root.submitSaveAs(false)
                   }
 
                   Button {
@@ -1766,14 +2038,109 @@ Item {
                 }
               }
 
-              PlainText {
+              // Expandable graphical folder browser
+              PanelSeparator {
+                visible: root.folderBrowserOpen
+                Layout.fillWidth: true
+                foreground: Commons.Color.popups.text
+              }
+
+              FolderPicker {
+                id: saveAsFolderPicker
+                visible: root.folderBrowserOpen
+                Layout.fillWidth: true
+                strings: root.i18nStrings
+                homeDir: root.homeDir
+                defaultSaveDir: root.defaultSaveDir
+                xdgDirs: root.xdgDirs
+                listHeight: Math.min(Commons.Style.space(184), Math.max(Commons.Style.space(120), Math.round(overlay.height * 0.22)))
+                onPathPicked: function(absPath) {
+                  root.saveAsError = ""
+                  root.saveAsConflictPath = ""
+                  root._syncingFolderField = true
+                  folderField.text = Model.displayPath(absPath, root.homeDir)
+                  root._syncingFolderField = false
+                }
+              }
+
+              // Compact "Use as default folder" toggle when a custom path is active or browsing
+              RowLayout {
+                visible: root.folderBrowserOpen
+                  || (Model.sanitizeDirectoryPath(folderField.text, root.homeDir) !== ""
+                      && Model.sanitizeDirectoryPath(folderField.text, root.homeDir) !== root.defaultSaveDir)
+                Layout.fillWidth: true
+                spacing: Commons.Style.spacing.md
+
+                Item {
+                  Layout.fillWidth: true
+                  implicitHeight: defaultToggleRow.implicitHeight
+
+                  Row {
+                    id: defaultToggleRow
+                    spacing: Commons.Style.spacing.md
+                    anchors.verticalCenter: parent.verticalCenter
+
+                    ToggleSwitch {
+                      checked: root.saveAsSetDefault
+                      foreground: Commons.Color.popups.text
+                      accent: Commons.Color.accent
+                      interactive: false
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+
+                    PlainText {
+                      text: strings.t("saveAs.setDefault")
+                      color: Commons.Util.alpha(Commons.Color.popups.text, 0.78)
+                      font.family: Commons.Style.font.family
+                      font.pixelSize: Commons.Style.font.caption
+                      anchors.verticalCenter: parent.verticalCenter
+                    }
+                  }
+
+                  MouseArea {
+                    anchors.fill: defaultToggleRow
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.saveAsSetDefault = !root.saveAsSetDefault
+                  }
+                }
+              }
+
+              // Inline validation error or overwrite confirmation bar
+              RowLayout {
                 visible: root.saveAsError !== ""
                 Layout.fillWidth: true
-                text: root.saveAsError
-                color: Commons.Color.urgent
-                font.family: Commons.Style.font.family
-                font.pixelSize: Commons.Style.font.caption
-                wrapMode: Text.WordWrap
+                spacing: Commons.Style.spacing.md
+
+                PlainText {
+                  text: "󰗖"
+                  color: Commons.Color.urgent
+                  font.family: Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.bodySmall
+                  Layout.alignment: Qt.AlignVCenter
+                }
+
+                PlainText {
+                  Layout.fillWidth: true
+                  Layout.alignment: Qt.AlignVCenter
+                  text: root.saveAsError
+                  color: Commons.Color.urgent
+                  font.family: Commons.Style.font.family
+                  font.pixelSize: Commons.Style.font.caption
+                  wrapMode: Text.WordWrap
+                }
+
+                Button {
+                  visible: root.saveAsConflictPath !== ""
+                  iconText: "󰆓"
+                  text: strings.t("saveAs.replace")
+                  foreground: Commons.Color.urgent
+                  accent: Commons.Color.urgent
+                  bordered: true
+                  enabled: !root.busyAction
+                  verticalPadding: Commons.Style.spacing.xxs
+                  horizontalPadding: Commons.Style.spacing.lg
+                  onClicked: root.submitSaveAs(true)
+                }
               }
             }
           }
@@ -1783,6 +2150,7 @@ Item {
             id: canvasWell
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.minimumHeight: Commons.Style.space(120)
             radius: Commons.Style.cornerRadius
             color: Commons.Util.alpha(Commons.Color.popups.text, 0.04)
             border.width: 1
@@ -1804,8 +2172,7 @@ Item {
                 : Qt.rect(0, 0, 0, 0)
             }
 
-            // Crisp hairline around the actual painted image bounds so dark shots
-            // stay cleanly separated from dark themes.
+            // Crisp hairline around the painted image so dark shots stay separated
             Rectangle {
               visible: previewImage.paintedWidth > 0 && previewImage.paintedHeight > 0
               x: previewImage.x + (previewImage.width - previewImage.paintedWidth) / 2 - 1
@@ -1832,7 +2199,7 @@ Item {
             }
           }
 
-          // ---- Bottom status bar
+          // ---- Bottom status bar (with clickable save folder pill)
           RowLayout {
             id: statusRow
             Layout.fillWidth: true
@@ -1864,15 +2231,181 @@ Item {
               elide: Text.ElideRight
             }
 
-            PlainText {
-              id: saveDirLabel
+            Button {
+              id: saveDirButton
               Layout.alignment: Qt.AlignVCenter
+              Layout.maximumWidth: Commons.Style.space(260)
+              iconText: "󰉖"
               text: Model.displayPath(root.defaultSaveDir, root.homeDir)
-              color: Commons.Util.alpha(Commons.Color.popups.text, 0.45)
+              fontSize: Commons.Style.font.caption
+              iconSize: Commons.Style.font.caption
+              foreground: Commons.Util.alpha(Commons.Color.popups.text, 0.62)
+              verticalPadding: Commons.Style.spacing.xxs
+              horizontalPadding: Commons.Style.spacing.sm
+              tooltipText: Model.neutralizeMarkup(strings.t("preview.saveDirTooltip"))
+              onClicked: root.openSaveAs(true)
+            }
+          }
+        }
+      }
+    }
+
+    // -------------------------------------------------------------- STANDALONE FOLDER CHOOSER
+
+    Item {
+      id: chooseFolderLayer
+      anchors.fill: parent
+      visible: root.phase === "chooseFolder"
+
+      Rectangle {
+        anchors.fill: parent
+        color: Commons.Color.menu.scrim
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onPressed: root.dismiss()
+      }
+
+      BorderSurface {
+        id: chooserCard
+        anchors.centerIn: parent
+        width: Math.min(Commons.Style.space(580), Math.max(Commons.Style.space(340), overlay.width - Commons.Style.gapsOut * 6))
+        height: Math.min(chooserCol.implicitHeight + contentTopInset + contentBottomInset, overlay.height - Commons.Style.gapsOut * 6)
+        radius: Commons.Style.cornerRadius
+        color: Commons.Color.popups.background
+        borderSpec: Commons.Border.surfaceSpec(
+          "popups", "border", Commons.Color.popups.border, Math.max(1, Commons.Style.space(2)))
+        padding: Commons.Style.spacing.panelPadding
+
+        LayoutMirroring.enabled: Commons.I18n.rightToLeft
+        LayoutMirroring.childrenInherit: true
+
+        property real chooserReveal: root.phase === "chooseFolder" ? 1 : 0
+        Behavior on chooserReveal {
+          NumberAnimation {
+            duration: Commons.Style.duration(180)
+            easing.type: Easing.Bezier
+            easing.bezierCurve: Commons.Style.easeOut
+          }
+        }
+        opacity: chooserReveal
+        scale: 0.96 + 0.04 * chooserReveal
+
+        MouseArea {
+          anchors.fill: parent
+          acceptedButtons: Qt.LeftButton | Qt.RightButton
+          onPressed: function(e) { e.accepted = true }
+        }
+
+        ColumnLayout {
+          id: chooserCol
+          anchors.fill: parent
+          anchors.topMargin: chooserCard.contentTopInset
+          anchors.rightMargin: chooserCard.contentRightInset
+          anchors.bottomMargin: chooserCard.contentBottomInset
+          anchors.leftMargin: chooserCard.contentLeftInset
+          spacing: Commons.Style.spacing.lg
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Commons.Style.spacing.md
+
+            PlainText {
+              text: "󰉖"
+              color: Commons.Color.accent
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.iconLarge
+              Layout.alignment: Qt.AlignVCenter
+            }
+
+            Column {
+              Layout.fillWidth: true
+              spacing: Commons.Style.spacing.xxs
+
+              PlainText {
+                text: strings.t("folderPicker.title")
+                color: Commons.Color.popups.text
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.title
+                font.bold: true
+              }
+
+              PlainText {
+                text: strings.t("folderPicker.subtitle")
+                color: Commons.Util.alpha(Commons.Color.popups.text, 0.58)
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+              }
+            }
+
+            Button {
+              iconText: "󰅖"
+              tooltipText: Model.neutralizeMarkup(strings.t("preview.closeTooltip"))
+              verticalPadding: Commons.Style.spacing.xs
+              horizontalPadding: Commons.Style.spacing.md
+              onClicked: root.dismiss()
+            }
+          }
+
+          PanelSeparator {
+            Layout.fillWidth: true
+            foreground: Commons.Color.popups.text
+          }
+
+          FolderPicker {
+            id: standaloneFolderPicker
+            Layout.fillWidth: true
+            strings: root.i18nStrings
+            homeDir: root.homeDir
+            defaultSaveDir: root.defaultSaveDir
+            xdgDirs: root.xdgDirs
+            currentPath: root.chooserPath
+            listHeight: Math.min(Commons.Style.space(260), Math.max(Commons.Style.space(150), Math.round(overlay.height * 0.34)))
+            onPathPicked: function(absPath) { root.chooserPath = absPath }
+          }
+
+          PanelSeparator {
+            Layout.fillWidth: true
+            foreground: Commons.Color.popups.text
+          }
+
+          RowLayout {
+            Layout.fillWidth: true
+            spacing: Commons.Style.spacing.md
+
+            PlainText {
+              Layout.fillWidth: true
+              Layout.alignment: Qt.AlignVCenter
+              text: Model.displayPath(root.chooserPath, root.homeDir)
+              color: Commons.Util.alpha(Commons.Color.popups.text, 0.64)
               font.family: Commons.Style.font.family
               font.pixelSize: Commons.Style.font.caption
               elide: Text.ElideMiddle
-              Layout.maximumWidth: Commons.Style.space(220)
+            }
+
+            Row {
+              spacing: Commons.Style.spacing.xs
+
+              Button {
+                visible: root.configuredSaveDir !== ""
+                text: strings.t("folderPicker.resetDefault")
+                onClicked: root.resetStandaloneFolder()
+              }
+
+              Button {
+                text: strings.t("folderPicker.cancel")
+                onClicked: root.dismiss()
+              }
+
+              Button {
+                iconText: "󰄬"
+                text: strings.t("folderPicker.useFolder")
+                bordered: true
+                selected: true
+                onClicked: root.confirmStandaloneFolder()
+              }
             }
           }
         }
@@ -1958,12 +2491,11 @@ Item {
               ? Commons.Style.spacing.md
               : Commons.Style.spacing.popupRowHeight
 
-            Rectangle {
+            PanelSeparator {
               visible: modelData.kind === "sep"
               anchors.verticalCenter: parent.verticalCenter
               width: parent.width
-              height: Commons.Style.spacing.hairline
-              color: Commons.Util.alpha(Commons.Color.popups.text, 0.12)
+              foreground: Commons.Color.popups.text
             }
 
             Rectangle {

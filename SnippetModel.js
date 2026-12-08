@@ -66,7 +66,9 @@ function parsePayload(rawJson) {
   }
   if (!parsed) parsed = {}
 
-  var mode = parsed.mode === "fullscreen" ? "fullscreen" : "region"
+  var mode = "region"
+  if (parsed.mode === "fullscreen") mode = "fullscreen"
+  else if (parsed.mode === "chooseFolder") mode = "chooseFolder"
   var delayNum = Number(parsed.delay)
   var delay = isFinite(delayNum) && delayNum > 0
     ? Math.min(MAX_DELAY_SECONDS, Math.round(delayNum))
@@ -371,4 +373,150 @@ function basename(path) {
   if (!clean) return ""
   var idx = clean.lastIndexOf("/")
   return idx === -1 ? clean : clean.slice(idx + 1)
+}
+
+// Validate a new single subfolder name entered in the inline FolderPicker.
+function sanitizeFolderName(input) {
+  var raw = String(input === undefined || input === null ? "" : input)
+  if (/[\x00-\x1f\x7f]/.test(raw)) return ""
+  var name = raw.trim()
+  if (!name || name.length > 120) return ""
+  if (name.indexOf("/") !== -1 || name.indexOf("\\") !== -1) return ""
+  if (name === "." || name === ".." || name.indexOf("..") !== -1) return ""
+  if (name.charAt(0) === ".") return ""
+  return name
+}
+
+function parentDirectory(dirPath) {
+  var clean = sanitizeDirectoryPath(dirPath, "")
+  if (!clean || clean === "/") return "/"
+  var idx = clean.lastIndexOf("/")
+  return idx <= 0 ? "/" : clean.slice(0, idx)
+}
+
+function joinPath(dirPath, childName) {
+  var base = sanitizeDirectoryPath(dirPath, "")
+  if (!base || !childName) return ""
+  return (base === "/" ? "" : base) + "/" + childName
+}
+
+// Build clickable breadcrumb segments for the folder browser, collapsing very
+// deep paths to keep the trail on a single calm row.
+function pathBreadcrumbs(dirPath, homeDir) {
+  var clean = sanitizeDirectoryPath(dirPath, homeDir)
+  if (!clean) return []
+  var home = sanitizeDirectoryPath(homeDir, "")
+  var crumbs = []
+
+  if (home && (clean === home || clean.indexOf(home + "/") === 0)) {
+    crumbs.push({ label: "~", path: home, clickable: true })
+    var rest = clean.slice(home.length).replace(/^\/+/, "")
+    if (rest) {
+      var parts = rest.split("/")
+      var acc = home
+      for (var i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue
+        acc = acc + "/" + parts[i]
+        crumbs.push({ label: sanitizePlainText(parts[i], 36), path: acc, clickable: true })
+      }
+    }
+  } else {
+    crumbs.push({ label: "/", path: "/", clickable: true })
+    var rootParts = clean.replace(/^\/+/, "").split("/")
+    var rootAcc = ""
+    for (var j = 0; j < rootParts.length; j++) {
+      if (!rootParts[j]) continue
+      rootAcc = rootAcc + "/" + rootParts[j]
+      crumbs.push({ label: sanitizePlainText(rootParts[j], 36), path: rootAcc, clickable: true })
+    }
+  }
+
+  if (crumbs.length > 5) {
+    return [
+      crumbs[0],
+      { label: "…", path: "", clickable: false },
+      crumbs[crumbs.length - 3],
+      crumbs[crumbs.length - 2],
+      crumbs[crumbs.length - 1]
+    ]
+  }
+  return crumbs
+}
+
+// Build deduplicated one-click destination chips for FolderPicker.
+// Omarchy often leaves XDG_DESKTOP_DIR equal to $HOME; deduplication collapses it.
+function buildQuickPlaces(defaultSaveDir, xdgDirs, homeDir, labels) {
+  var home = sanitizeDirectoryPath(homeDir, "")
+  var xdg = xdgDirs && typeof xdgDirs === "object" ? xdgDirs : {}
+  var lbl = labels && typeof labels === "object" ? labels : {}
+
+  var pics = sanitizeDirectoryPath(xdg.pictures || "", home) || (home ? home + "/Pictures" : "")
+  var defaultShots = sanitizeDirectoryPath(defaultSaveDir || "", home) || (pics ? pics + "/Screenshots" : "")
+  var candidates = [
+    { id: "screenshots", icon: "󰥶", label: lbl.screenshots || "Screenshots", path: defaultShots },
+    { id: "pictures",    icon: "󰋯", label: lbl.pictures || "Pictures",       path: pics },
+    { id: "downloads",   icon: "󰇚", label: lbl.downloads || "Downloads",     path: sanitizeDirectoryPath(xdg.downloads || "", home) },
+    { id: "documents",   icon: "󰧮", label: lbl.documents || "Documents",     path: sanitizeDirectoryPath(xdg.documents || "", home) },
+    { id: "desktop",     icon: "󰇄", label: lbl.desktop || "Desktop",         path: sanitizeDirectoryPath(xdg.desktop || "", home) },
+    { id: "home",        icon: "󰚡", label: lbl.home || "Home",               path: home }
+  ]
+
+  var seen = Object.create(null)
+  var out = []
+  for (var i = 0; i < candidates.length; i++) {
+    var c = candidates[i]
+    if (!c.path || seen[c.path]) continue
+    // If Desktop resolves to $HOME, prefer showing Home instead of Desktop.
+    if (c.id === "desktop" && home && c.path === home) continue
+    seen[c.path] = true
+    out.push(c)
+  }
+  return out
+}
+
+// Read this plugin's inline bar layout settings from shell.barConfig so hotkey
+// summons inherit preferences configured from the bar menu or folder picker.
+function extractEntrySettings(barConfig, pluginId) {
+  if (!barConfig || typeof barConfig !== "object" || !pluginId) return {}
+  var layout = barConfig.layout
+  if (!layout || typeof layout !== "object") return {}
+  var sections = ["left", "centerBegin", "center", "centerEnd", "tray", "right"]
+  for (var s = 0; s < sections.length; s++) {
+    var arr = layout[sections[s]]
+    if (!Array.isArray(arr)) continue
+    for (var i = 0; i < arr.length; i++) {
+      var entry = arr[i]
+      if (!entry || typeof entry !== "object") continue
+      if (String(entry.id || "") === pluginId) {
+        var copy = {}
+        for (var k in entry) {
+          if (k !== "id" && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+            copy[k] = entry[k]
+          }
+        }
+        return copy
+      }
+    }
+  }
+  return {}
+}
+
+// Produce a clean inline settings payload for shell.updateEntryInline.
+function mergeInlineSettings(existing, patch) {
+  var next = {}
+  if (existing && typeof existing === "object") {
+    for (var k in existing) {
+      if (k !== "id" && k !== "__proto__" && k !== "constructor" && k !== "prototype") {
+        next[k] = existing[k]
+      }
+    }
+  }
+  if (patch && typeof patch === "object") {
+    for (var pk in patch) {
+      if (pk === "id" || pk === "__proto__" || pk === "constructor" || pk === "prototype") continue
+      if (patch[pk] === undefined) delete next[pk]
+      else next[pk] = patch[pk]
+    }
+  }
+  return next
 }

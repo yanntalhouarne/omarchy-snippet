@@ -93,6 +93,12 @@ test("parsePayload handles malformed, oversized, and bounded payloads", () => {
 
   const traversal = M.parsePayload(JSON.stringify({ saveDir: "/tmp/../etc" }))
   assert.equal(traversal.saveDir, "")
+
+  const chooser = M.parsePayload(JSON.stringify({ mode: "chooseFolder" }))
+  assert.equal(chooser.mode, "chooseFolder")
+
+  const unknownMode = M.parsePayload(JSON.stringify({ mode: "shellExec" }))
+  assert.equal(unknownMode.mode, "region")
 })
 
 test("toFileUrl encodes spaces, hash, percent, and query characters", () => {
@@ -193,8 +199,75 @@ test("resolveDefaultSaveDir honors priority order", () => {
   )
 })
 
+test("sanitizeFolderName rejects traversal, slashes, hidden folders, and control chars", () => {
+  assert.equal(M.sanitizeFolderName("Work Shots"), "Work Shots")
+  assert.equal(M.sanitizeFolderName("2026-12"), "2026-12")
+  assert.equal(M.sanitizeFolderName("a/b"), "")
+  assert.equal(M.sanitizeFolderName("a\\b"), "")
+  assert.equal(M.sanitizeFolderName(".."), "")
+  assert.equal(M.sanitizeFolderName("foo..bar"), "")
+  assert.equal(M.sanitizeFolderName(".secret"), "")
+  assert.equal(M.sanitizeFolderName("bad\nfolder"), "")
+  assert.equal(M.sanitizeFolderName(""), "")
+  assert.equal(M.sanitizeFolderName("x".repeat(140)), "")
+})
+
+test("parentDirectory and joinPath handle root and nested paths", () => {
+  assert.equal(M.parentDirectory("/home/yann/Pictures/Screenshots"), "/home/yann/Pictures")
+  assert.equal(M.parentDirectory("/home"), "/")
+  assert.equal(M.parentDirectory("/"), "/")
+  assert.equal(M.joinPath("/", "tmp"), "/tmp")
+  assert.equal(M.joinPath("/home/yann", "Shots"), "/home/yann/Shots")
+})
+
+test("pathBreadcrumbs builds tilde-rooted segments and compacts very deep paths", () => {
+  assert.deepEqual(plain(M.pathBreadcrumbs("/home/yann/Pictures/Screenshots", "/home/yann")), [
+    { label: "~", path: "/home/yann", clickable: true },
+    { label: "Pictures", path: "/home/yann/Pictures", clickable: true },
+    { label: "Screenshots", path: "/home/yann/Pictures/Screenshots", clickable: true }
+  ])
+  const deep = plain(M.pathBreadcrumbs("/home/yann/a/b/c/d/e/f", "/home/yann"))
+  assert.equal(deep.length, 5)
+  assert.equal(deep[0].label, "~")
+  assert.equal(deep[1].label, "…")
+  assert.equal(deep[1].clickable, false)
+  assert.equal(deep[4].label, "f")
+})
+
+test("buildQuickPlaces deduplicates Desktop matching HOME and preserves order", () => {
+  const places = plain(M.buildQuickPlaces(
+    "/home/yann/Pictures/Screenshots",
+    {
+      pictures: "/home/yann/Pictures",
+      downloads: "/home/yann/Downloads",
+      documents: "/home/yann/Documents",
+      desktop: "/home/yann/"
+    },
+    "/home/yann",
+    {}
+  ))
+  assert.deepEqual(places.map((p) => p.id), ["screenshots", "pictures", "downloads", "documents", "home"])
+})
+
+test("extractEntrySettings and mergeInlineSettings read/update flat bar entries safely", () => {
+  const barConfig = {
+    layout: {
+      right: [
+        { id: "omarchy.tray" },
+        { id: "io.github.yanntalhouarne.omarchy-snippet", saveDir: "~/Shots", closeAfterCopy: true }
+      ]
+    }
+  }
+  const found = plain(M.extractEntrySettings(barConfig, "io.github.yanntalhouarne.omarchy-snippet"))
+  assert.deepEqual(found, { saveDir: "~/Shots", closeAfterCopy: true })
+
+  const merged = plain(M.mergeInlineSettings(found, { id: "ignored", includeCursor: true, saveDir: "" }))
+  assert.deepEqual(merged, { saveDir: "", closeAfterCopy: true, includeCursor: true })
+  assert.equal(Object.prototype.hasOwnProperty.call(merged, "id"), false)
+})
+
 test("UI safety audit: QML files never use raw Text {} without Text.PlainText and neutralize tooltip/notification sinks", () => {
-  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "PlainText.qml"]
+  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml", "PlainText.qml"]
   for (const file of qmlFiles) {
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8")
     if (file !== "PlainText.qml") {
@@ -220,7 +293,7 @@ test("UI safety audit: QML files never use raw Text {} without Text.PlainText an
 
 test("i18n audit: every strings.t / strings.tn key exists in i18n/en.json", () => {
   const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, "i18n/en.json"), "utf8"))
-  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml"]
+  const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml"]
   for (const file of qmlFiles) {
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8")
     for (const match of content.matchAll(/strings\.tn?\(\s*"([^"]+)"/g)) {
