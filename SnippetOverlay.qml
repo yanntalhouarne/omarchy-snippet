@@ -327,6 +327,8 @@ Item {
     if (ocrCropProc.running) ocrCropProc.running = false
     if (ocrProc.running) ocrProc.running = false
     if (ocrCopyProc.running) ocrCopyProc.running = false
+    ocrCopyProc.payload = ""
+    ocrCopyProc.stdinEnabled = false
     if (hyprWinProc.running) hyprWinProc.running = false
   }
 
@@ -1554,9 +1556,13 @@ Item {
         root._setErrorStatus(strings.t("error.ocrEmpty"))
         return
       }
+      var ocrText = extracted
+      extracted = ""
       ocrCopyProc.token = token
-      ocrCopyProc.charCount = extracted.length
-      ocrCopyProc.command = ["wl-copy", "--", extracted]
+      ocrCopyProc.charCount = ocrText.length
+      ocrCopyProc.payload = ocrText
+      ocrCopyProc.stdinEnabled = true
+      ocrCopyProc.command = ["wl-copy", "--type", "text/plain;charset=utf-8"]
       ocrCopyProc.running = true
     }
   }
@@ -1565,7 +1571,17 @@ Item {
     id: ocrCopyProc
     property int token: 0
     property int charCount: 0
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
     onExited: function(code) {
+      payload = ""
+      stdinEnabled = false
       if (token !== root.sessionToken) return
       if (code !== 0) {
         root._setErrorStatus(strings.t("error.copy"))

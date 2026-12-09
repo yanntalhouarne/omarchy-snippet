@@ -336,6 +336,12 @@ test("UI safety audit: QML files never use raw Text {} without Text.PlainText an
   assert.equal(overlay.includes("omarchy-notification-send"), true)
   const notifyBlock = overlay.slice(overlay.indexOf("function _sendNotification"), overlay.indexOf("function _formatDims"))
   assert.equal((notifyBlock.match(/Model\.neutralizeMarkup\(/g) || []).length >= 5, true)
+  assert.equal(
+    /wl-copy["']\s*,\s*["']--["']\s*,/.test(overlay),
+    false,
+    "wl-copy must receive clipboard text via stdin, never process argv"
+  )
+  assert.equal(overlay.includes("ocrCopyProc.stdinEnabled = true"), true, "OCR copy must stream text over stdin")
 })
 
 test("i18n audit: every strings.t / strings.tn key exists in en.json and all locale catalogs match keys", () => {
