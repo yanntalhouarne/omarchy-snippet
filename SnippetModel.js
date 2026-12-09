@@ -661,14 +661,23 @@ function sanitizeAnnotationText(value) {
   return s
 }
 
-// Escape literal annotation text passed as an argv value to ImageMagick `-annotate`
-// so `%` format escapes and leading `@file` references are always rendered literally.
+// Escape literal annotation text for ImageMagick `-annotate` inside `-script -`
+// stdin streams so `%` format escapes and leading `@file` references render literally.
 function escapeMagickAnnotateText(value) {
   var clean = sanitizeAnnotationText(value)
   if (!clean) return ""
   clean = clean.replace(/\\/g, "\\\\").replace(/%/g, "%%")
   if (clean.charAt(0) === "@") clean = "\\" + clean
   return clean
+}
+
+// Quote a single token for an ImageMagick 7 `-script -` stdin stream so
+// user-entered annotation text never appears in process arguments (/proc/pid/cmdline).
+function quoteMagickScriptToken(token) {
+  var s = String(token === undefined || token === null ? "" : token)
+    .replace(/[\x00-\x1f\x7f]/g, " ")
+  if (s === "(" || s === ")") return s
+  return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"'
 }
 
 function pickBadgeTextColor(hexColor) {
@@ -775,7 +784,8 @@ function collectBlurRegions(strokes, cropX, cropY, cropW, cropH) {
   return regions
 }
 
-// Collect step badge numerals and text callouts rendered safely via `-annotate` argv.
+// Collect step badge numerals and text callouts rendered safely via `-annotate`
+// inside an ImageMagick `-script -` stdin stream (never exposed in process argv).
 function collectTextAnnotations(strokes, cropX, cropY, cropW, cropH) {
   var out = []
   if (!Array.isArray(strokes) || strokes.length === 0) return out
@@ -985,16 +995,18 @@ function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
   return rendered > 0 ? lines.join("\n") + "\n" : ""
 }
 
-// Assemble full argv array for ImageMagick 7 export (crop + pixelate redact +
-// MVG vector markup + safe `-annotate` text/step badges + optional beautify card).
-function buildMagickExportArgs(capturePath, outPath, opts) {
+// Assemble an ImageMagick 7 `-script -` stdin script (crop + pixelate redact +
+// MVG vector markup + escaped `-annotate` text/step badges + optional beautify card).
+// Streaming the script over stdin ensures user-entered text annotations never appear
+// in process arguments (`/proc/<pid>/cmdline`).
+function buildMagickExportScript(capturePath, outPath, opts) {
   var o = opts || {}
   var cw = Math.max(1, Math.round(Number(o.cropW) || 1))
   var ch = Math.max(1, Math.round(Number(o.cropH) || 1))
-  var args = ["magick", "png:" + String(capturePath || "")]
+  var tokens = ["png:" + String(capturePath || "")]
 
   if (!o.fullCrop && o.geom) {
-    args.push("-crop", String(o.geom), "+repage")
+    tokens.push("-crop", String(o.geom), "+repage")
   }
 
   // 1. Destructive pixelation for redaction boxes (applied BEFORE vector markup).
@@ -1004,7 +1016,7 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
   for (var b = 0; b < blurs.length; b++) {
     var br = blurs[b]
     if (!br) continue
-    args.push(
+    tokens.push(
       "(", "+clone",
       "-crop", br.width + "x" + br.height + "+" + br.x + "+" + br.y, "+repage",
       "-filter", "Point",
@@ -1021,10 +1033,10 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
 
   // 2. Vector markup via numeric-only MVG file
   if (o.mvgPath) {
-    args.push("-draw", "@" + String(o.mvgPath))
+    tokens.push("-draw", "@" + String(o.mvgPath))
   }
 
-  // 3. Text & step badge numerals passed as literal escaped argv values
+  // 3. Text & step badge numerals serialized safely inside stdin script tokens
   var texts = Array.isArray(o.textAnnotations) ? o.textAnnotations : []
   var fontArg = (typeof o.fontPath === "string" && o.fontPath.length > 0 && o.fontPath.charAt(0) === "/")
     ? o.fontPath
@@ -1032,14 +1044,14 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
   for (var t = 0; t < texts.length; t++) {
     var ta = texts[t]
     if (!ta || !ta.escapedText) continue
-    args.push("-font", fontArg, "-pointsize", String(ta.fontSize))
+    tokens.push("-font", fontArg, "-pointsize", String(ta.fontSize))
     if (ta.kind === "step") {
       // Center badge numeral inside circle using Center gravity offset from image center
       var offX = Math.round(ta.x - cw / 2)
       var offY = Math.round(ta.y - ch / 2)
       var signX = offX >= 0 ? ("+" + offX) : String(offX)
       var signY = offY >= 0 ? ("+" + offY) : String(offY)
-      args.push("-gravity", "Center", "-stroke", "none", "-fill", ta.color,
+      tokens.push("-gravity", "Center", "-stroke", "none", "-fill", ta.color,
         "-annotate", signX + signY, ta.escapedText)
     } else {
       var tx = Math.round(ta.x)
@@ -1047,7 +1059,7 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
       var sx = tx >= 0 ? ("+" + tx) : String(tx)
       var sy = ty >= 0 ? ("+" + ty) : String(ty)
       var haloW = Math.max(2, Math.round(ta.fontSize * 0.14))
-      args.push("-gravity", "NorthWest",
+      tokens.push("-gravity", "NorthWest",
         "-stroke", ta.haloColor || "#0b0d12", "-strokewidth", String(haloW),
         "-fill", ta.haloColor || "#0b0d12",
         "-annotate", sx + sy, ta.escapedText,
@@ -1056,7 +1068,7 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
     }
   }
   if (texts.length > 0) {
-    args.push("-gravity", "NorthWest", "-stroke", "none")
+    tokens.push("-gravity", "NorthWest", "-stroke", "none")
   }
 
   // 4. Optional Beautify presentation card (rounded corners + drop shadow + gradient backdrop)
@@ -1068,7 +1080,7 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
     var canvasH = ch + pad * 2
     var cornerDraw = "fill black polygon 0,0 0," + radius + " " + radius + ",0 "
       + "fill white circle " + radius + "," + radius + " " + radius + ",0"
-    args.push(
+    tokens.push(
       "-alpha", "set",
       "(", "+clone", "-alpha", "extract", "-draw", cornerDraw,
       "(", "+clone", "-flip", ")", "-compose", "Multiply", "-composite",
@@ -1081,8 +1093,12 @@ function buildMagickExportArgs(capturePath, outPath, opts) {
     )
   }
 
-  args.push("-depth", "8", "png:" + String(outPath || ""))
-  return args
+  tokens.push("-depth", "8", "-write", "png:" + String(outPath || ""), "-exit")
+  var quoted = []
+  for (var i = 0; i < tokens.length; i++) {
+    quoted.push(quoteMagickScriptToken(tokens[i]))
+  }
+  return quoted.join("\n") + "\n"
 }
 
 // ------------------------------------------------------------------ Hyprland window snap

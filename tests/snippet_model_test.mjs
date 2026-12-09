@@ -342,6 +342,10 @@ test("UI safety audit: QML files never use raw Text {} without Text.PlainText an
     "wl-copy must receive clipboard text via stdin, never process argv"
   )
   assert.equal(overlay.includes("ocrCopyProc.stdinEnabled = true"), true, "OCR copy must stream text over stdin")
+  assert.equal(overlay.includes('["magick", "-script", "-"]'), true, "ImageMagick export must stream commands over stdin")
+  assert.equal(overlay.includes("cropProc.stdinEnabled = true"), true, "cropProc must enable stdin for -script -")
+  assert.equal(overlay.includes("buildMagickExportArgs"), false, "user text annotations must not be passed in magick argv")
+  assert.equal(overlay.includes("historyWriteProc.stdinEnabled = true"), true, "history manifest must be written over stdin")
 })
 
 test("i18n audit: every strings.t / strings.tn key exists in en.json and all locale catalogs match keys", () => {
@@ -443,7 +447,7 @@ test("cleanOcrText and session history manifest enforce strict containment and e
   assert.equal(evictedTotal, 2)
 })
 
-test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when installed", () => {
+test("buildMagickExportScript executes cleanly via stdin with ImageMagick when installed", () => {
   let hasMagick = true
   try { execFileSync("magick", ["-version"], { stdio: "ignore" }) } catch { hasMagick = false }
   if (!hasMagick) return
@@ -471,7 +475,7 @@ test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when in
       { tool: "arrow", color: "#ef4444", width: 5, points: [{ x: 260, y: 180 }, { x: 165, y: 80 }] },
       { tool: "highlighter", color: "#facc15", width: 6, points: [{ x: 40, y: 160 }, { x: 220, y: 160 }] },
       { tool: "step", color: "#22c55e", width: 6, stepNumber: 1, points: [{ x: 280, y: 190 }] },
-      { tool: "text", color: "#f8fafc", width: 5, text: "@literal 100% ok", points: [{ x: 40, y: 200 }] }
+      { tool: "text", color: "#f8fafc", width: 5, text: '@/etc/passwd 100% %w "quoted" ok', points: [{ x: 40, y: 200 }] }
     ]
     const mvg = M.buildMagickMvg(strokes, 0, 0, 400, 260)
     fs.writeFileSync(mvgFile, mvg)
@@ -479,7 +483,7 @@ test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when in
     const textAnnotations = plain(M.collectTextAnnotations(strokes, 0, 0, 400, 260))
     assert.equal(blurRegions.length, 2, "two blur regions collected")
 
-    const plainArgs = plain(M.buildMagickExportArgs(inPng, outPlainPng, {
+    const plainScript = M.buildMagickExportScript(inPng, outPlainPng, {
       fullCrop: true,
       cropW: 400,
       cropH: 260,
@@ -488,14 +492,16 @@ test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when in
       textAnnotations,
       fontPath,
       beautify: false
-    }))
-    execFileSync(plainArgs[0], plainArgs.slice(1))
+    })
+    assert.equal(plainScript.includes("-write"), true, "script explicitly writes output")
+    assert.equal(plainScript.includes('\\"quoted\\"'), true, "script escapes embedded double quotes")
+    execFileSync("magick", ["-script", "-"], { input: plainScript, encoding: "utf8" })
     const plainDims = execFileSync("magick", ["identify", "-format", "%wx%h", outPlainPng], { encoding: "utf8" }).trim()
     assert.equal(plainDims, "400x260", "plain export preserves full canvas dimensions after pixelation")
     const markerHex = execFileSync("magick", [outPlainPng, "-format", "%[hex:u.p{340,220}]", "info:"], { encoding: "utf8" }).trim().toLowerCase()
     assert.ok(markerHex.startsWith("38bdf8"), `unredacted corner marker preserved (got ${markerHex})`)
 
-    const args = plain(M.buildMagickExportArgs(inPng, outPng, {
+    const script = M.buildMagickExportScript(inPng, outPng, {
       fullCrop: true,
       cropW: 400,
       cropH: 260,
@@ -505,8 +511,8 @@ test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when in
       fontPath,
       beautify: true,
       beautifyPreset: "ocean"
-    }))
-    execFileSync(args[0], args.slice(1))
+    })
+    execFileSync("magick", ["-script", "-"], { input: script, encoding: "utf8" })
     const st = fs.statSync(outPng)
     assert.ok(st.size > 1000, "beautified annotated output PNG written")
     const beautyDims = execFileSync("magick", ["identify", "-format", "%wx%h", outPng], { encoding: "utf8" }).trim()

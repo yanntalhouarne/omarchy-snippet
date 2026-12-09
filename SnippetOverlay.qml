@@ -322,6 +322,8 @@ Item {
     autoCloseTimer.stop()
     if (grimProc.running) grimProc.running = false
     if (cropProc.running) cropProc.running = false
+    cropProc.scriptPayload = ""
+    cropProc.stdinEnabled = false
     if (copyProc.running) copyProc.running = false
     if (saveProc.running) saveProc.running = false
     if (ocrCropProc.running) ocrCropProc.running = false
@@ -446,13 +448,17 @@ Item {
     var manifestJson = JSON.stringify(res.entries)
     var args = [
       "bash", "-c",
-      'set -e; mkdir -p -m 0700 -- "$1"; chmod 0700 -- "$1" 2>/dev/null || true; cp -- "$2" "$3"; chmod 0600 -- "$3"; tmp=$(mktemp -- "$1/.hist.XXXXXX"); printf "%s" "$4" > "$tmp"; chmod 0600 -- "$tmp"; mv -f -- "$tmp" "$1/history.json"; shift 4; for old in "$@"; do [[ -n "$old" ]] && rm -f -- "$old"; done',
-      "_", root.historyDir, pngPath, cleanDest, manifestJson
+      'set -euo pipefail; umask 077; parent=$(dirname -- "$1"); [[ ! -L "$parent" && ! -L "$1" ]]; mkdir -p -m 0700 -- "$1"; chmod 0700 -- "$1" 2>/dev/null || true; [[ ! -L "$3" ]]; tmp_png=$(mktemp -- "$1/.png.XXXXXX"); tmp_json=$(mktemp -- "$1/.hist.XXXXXX"); trap \'rm -f -- "$tmp_png" "$tmp_json"\' EXIT; cp -- "$2" "$tmp_png"; chmod 0600 -- "$tmp_png"; mv -f -- "$tmp_png" "$3"; cat > "$tmp_json"; chmod 0600 -- "$tmp_json"; mv -f -- "$tmp_json" "$1/history.json"; shift 3; for old in "$@"; do [[ -n "$old" && ! -L "$old" ]] && rm -f -- "$old"; done',
+      "_", root.historyDir, pngPath, cleanDest
     ]
     for (var i = 0; i < res.evicted.length; i++) {
       args.push(res.evicted[i])
     }
-    Quickshell.execDetached(args)
+    if (historyWriteProc.running) historyWriteProc.running = false
+    historyWriteProc.payload = manifestJson
+    historyWriteProc.stdinEnabled = true
+    historyWriteProc.command = args
+    historyWriteProc.running = true
   }
 
   function _beginChooseFolderFlow() {
@@ -1168,11 +1174,7 @@ Item {
       Quickshell.execDetached(["rm", "-f", "--", root.croppedCachePath])
 
     if (!hasMvg) {
-      cropProc.hasDrawings = hasEffects
-      cropProc.targetPath = outPath
-      cropProc.cacheKey = key
-      cropProc.token = root.sessionToken
-      cropProc.command = Model.buildMagickExportArgs(root.captureImagePath, outPath, {
+      _launchCropExport(outPath, key, hasEffects, root.sessionToken, {
         fullCrop: fullCrop,
         geom: geom,
         cropW: root.cropW,
@@ -1184,7 +1186,6 @@ Item {
         beautify: root.beautifyEnabled,
         beautifyPreset: root.beautifyPreset
       })
-      cropProc.running = true
       return
     }
 
@@ -1204,6 +1205,18 @@ Item {
     mvgFile.token = root.sessionToken
     mvgFile.path = mvgPath
     mvgFile.setText(mvgText)
+  }
+
+  function _launchCropExport(outPath, cacheKey, hasDrawings, token, opts) {
+    if (cropProc.running) cropProc.running = false
+    cropProc.hasDrawings = hasDrawings
+    cropProc.targetPath = outPath
+    cropProc.cacheKey = cacheKey
+    cropProc.token = token
+    cropProc.scriptPayload = Model.buildMagickExportScript(root.captureImagePath, outPath, opts)
+    cropProc.stdinEnabled = true
+    cropProc.command = ["magick", "-script", "-"]
+    cropProc.running = true
   }
 
   function _dispatchReadyPng(pngPath) {
@@ -1487,6 +1500,22 @@ Item {
     onLoadFailed: root.historyEntries = []
   }
 
+  Process {
+    id: historyWriteProc
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: {
+      payload = ""
+      stdinEnabled = false
+    }
+  }
+
   // Query active monitor windows from Hyprland for click-to-snap window capture.
   Process {
     id: hyprWinProc
@@ -1599,7 +1628,10 @@ Item {
 
   Process {
     id: mktempProc
-    command: ["mktemp", "-d", "-t", "omarchy-snippet.XXXXXX"]
+    command: [
+      "bash", "-c",
+      'set -e; umask 077; if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" ]]; then exec mktemp -d -p "$XDG_RUNTIME_DIR" omarchy-snippet.XXXXXX; fi; exec mktemp -d -t omarchy-snippet.XXXXXX'
+    ]
     property string createdDir: ""
     stdout: SplitParser {
       onRead: function(line) {
@@ -1657,11 +1689,7 @@ Item {
     property int token: 0
     onSaved: {
       if (token !== root.sessionToken || !root.busyAction) return
-      cropProc.hasDrawings = true
-      cropProc.targetPath = pendingOutPath
-      cropProc.cacheKey = pendingCacheKey
-      cropProc.token = token
-      cropProc.command = Model.buildMagickExportArgs(root.captureImagePath, pendingOutPath, {
+      root._launchCropExport(pendingOutPath, pendingCacheKey, true, token, {
         fullCrop: pendingFullCrop,
         geom: pendingGeom,
         cropW: root.cropW,
@@ -1673,7 +1701,6 @@ Item {
         beautify: root.beautifyEnabled,
         beautifyPreset: root.beautifyPreset
       })
-      cropProc.running = true
     }
     onSaveFailed: {
       if (token !== root.sessionToken) return
@@ -1687,7 +1714,17 @@ Item {
     property string targetPath: ""
     property string cacheKey: ""
     property int token: 0
+    property string scriptPayload: ""
+    onStarted: {
+      if (stdinEnabled) {
+        write(scriptPayload)
+        scriptPayload = ""
+        stdinEnabled = false
+      }
+    }
     onExited: function(code) {
+      scriptPayload = ""
+      stdinEnabled = false
       if (token !== root.sessionToken) return
       if (code !== 0 || !targetPath) {
         root._setErrorStatus(strings.t(hasDrawings ? "error.annotate" : "error.crop"))
