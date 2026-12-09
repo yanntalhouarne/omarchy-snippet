@@ -7,6 +7,7 @@ import Quickshell.Wayland
 import qs.Commons as Commons
 import qs.Ui
 import "SnippetModel.js" as Model
+import "AnnotationPainter.js" as Painter
 
 // Fullscreen screen-freeze region selector, Windows Snipping Tool style
 // preview overlay with right-click Copy / Save / Save As + graphical folder
@@ -24,6 +25,9 @@ Item {
     : "io.github.yanntalhouarne.omarchy-snippet"
   readonly property string homeDir: String(Quickshell.env("HOME") || "")
   readonly property string envScreenshotDir: String(Quickshell.env("OMARCHY_SCREENSHOT_DIR") || "")
+  readonly property string runtimeDir: String(Quickshell.env("XDG_RUNTIME_DIR") || "")
+  readonly property string historyDir: runtimeDir ? (runtimeDir.replace(/\/+$/, "") + "/omarchy-snippet/history") : ""
+  readonly property string historyManifestPath: historyDir ? (historyDir + "/history.json") : ""
 
   // "idle" | "countdown" | "capturing" | "selecting" | "preview" | "chooseFolder"
   property string phase: "idle"
@@ -38,6 +42,8 @@ Item {
   property bool closeAfterCopy: false
   property bool closeAfterSave: false
   property bool includeCursor: false
+  property bool windowSnap: true
+  property bool beautifyDefault: false
   property bool notifyOnAction: true
 
   readonly property string defaultSaveDir: Model.resolveDefaultSaveDir(
@@ -73,6 +79,7 @@ Item {
   // Drawing / annotation state (coordinates stored in full capture pixel space
   // so strokes stay anchored to the exact pixels if the user adjusts crop)
   property bool drawMode: false
+  property string drawTool: Model.DEFAULT_DRAW_TOOL // "pen"|"arrow"|"rect"|"highlighter"|"blur"|"step"|"text"
   property string brushColor: Model.DEFAULT_BRUSH_COLOR
   property int brushSize: Model.DEFAULT_BRUSH_SIZE
   property var strokes: []
@@ -83,6 +90,34 @@ Item {
   property real drawCursorX: -1
   property real drawCursorY: -1
   property bool drawCursorInside: false
+  readonly property int nextStepNumber: Model.nextStepNumber(strokes)
+
+  // Inline floating text annotation input state
+  property bool textInputOpen: false
+  property real textInputLocalX: 0
+  property real textInputLocalY: 0
+  property real textInputImgX: 0
+  property real textInputImgY: 0
+
+  // Beautify card frame state (rounded corners + drop shadow + gradient backdrop)
+  property bool beautifyEnabled: false
+  property string beautifyPreset: Model.DEFAULT_BEAUTIFY_PRESET
+
+  // Optional OCR (tesseract) & font probe state
+  property bool envProbed: false
+  property bool tesseractAvailable: false
+  property string exportFontPath: ""
+  property bool justCopiedOcr: false
+
+  // Hyprland click-to-snap window list for current monitor/workspace
+  property bool windowSnapActive: true
+  property var detectedWindows: []
+  property var hoveredWindow: null
+
+  // Reopen & session history state
+  property string reopenSourcePath: ""
+  property string lastReadyPngPath: ""
+  property var historyEntries: []
 
   // Logical selection rectangle inside the fullscreen overlay window
   property real selX: 0
@@ -147,6 +182,8 @@ Item {
     if (opts.hasCloseAfterCopy) root.closeAfterCopy = opts.closeAfterCopy
     if (opts.hasCloseAfterSave) root.closeAfterSave = opts.closeAfterSave
     if (opts.hasIncludeCursor) root.includeCursor = opts.includeCursor
+    if (opts.hasWindowSnap) root.windowSnap = opts.windowSnap
+    if (opts.hasBeautifyDefault) root.beautifyDefault = opts.beautifyDefault
     if (opts.hasNotifyOnAction) root.notifyOnAction = opts.notifyOnAction
 
     root.requestedScreenName = opts.screenName
@@ -154,9 +191,18 @@ Item {
     root.sessionToken += 1
     _resetInteractiveUi()
     _resolveXdgDirs()
+    _probeOptionalTools()
+    if (root.historyManifestPath) historyReadFile.reload()
 
     if (opts.mode === "chooseFolder") {
       _beginChooseFolderFlow()
+    } else if (opts.mode === "reopen") {
+      var validReopen = Model.sanitizeHistoryPath(opts.reopenPath, root.historyDir)
+      if (validReopen) {
+        _beginReopenFlow(validReopen)
+      } else {
+        _beginCaptureFlow("region", 0)
+      }
     } else {
       _beginCaptureFlow(opts.mode, opts.delay)
     }
@@ -208,6 +254,8 @@ Item {
     root.closeAfterCopy = saved.closeAfterCopy === true
     root.closeAfterSave = saved.closeAfterSave === true
     root.includeCursor = saved.includeCursor === true
+    root.windowSnap = saved.windowSnap !== false
+    root.beautifyDefault = saved.beautifyDefault === true
     root.notifyOnAction = saved.notifyOnAction !== false
   }
 
@@ -219,6 +267,8 @@ Item {
       var current = Model.extractEntrySettings(root.shell.barConfig, root.pluginId)
       var next = Model.mergeInlineSettings(current, {
         saveDir: stored,
+        windowSnap: root.windowSnap,
+        beautifyDefault: root.beautifyDefault,
         closeAfterCopy: root.closeAfterCopy,
         closeAfterSave: root.closeAfterSave,
         includeCursor: root.includeCursor,
@@ -233,6 +283,7 @@ Item {
     root.menuHighlight = -1
     root.drawMode = false
     root.drawCursorInside = false
+    root.textInputOpen = false
     root.saveAsOpen = false
     root.folderBrowserOpen = false
     root.saveAsSetDefault = false
@@ -241,6 +292,7 @@ Item {
     root.statusMessage = ""
     root.statusTone = "idle"
     root.justCopied = false
+    root.justCopiedOcr = false
     root.justSaved = false
     root.busyAction = false
     root.pendingAction = ""
@@ -252,6 +304,10 @@ Item {
     root.adjustMode = false
     root.hasSelection = false
     root.pointerInside = false
+    root.hoveredWindow = null
+    root.detectedWindows = []
+    root.reopenSourcePath = ""
+    root.lastReadyPngPath = ""
     root.selX = 0
     root.selY = 0
     root.selW = 0
@@ -268,6 +324,10 @@ Item {
     if (cropProc.running) cropProc.running = false
     if (copyProc.running) copyProc.running = false
     if (saveProc.running) saveProc.running = false
+    if (ocrCropProc.running) ocrCropProc.running = false
+    if (ocrProc.running) ocrProc.running = false
+    if (ocrCopyProc.running) ocrCopyProc.running = false
+    if (hyprWinProc.running) hyprWinProc.running = false
   }
 
   function _cleanupTempDir() {
@@ -312,6 +372,85 @@ Item {
     if (root.xdgResolved || xdgProc.running) return
     xdgProc.collected = []
     xdgProc.running = true
+  }
+
+  function _probeOptionalTools() {
+    if (root.envProbed || envProbeProc.running) return
+    envProbeProc.collected = []
+    envProbeProc.running = true
+  }
+
+  function _queryHyprlandWindows() {
+    root.detectedWindows = []
+    root.hoveredWindow = null
+    if (!root.windowSnapActive) return
+    hyprWinProc.token = root.sessionToken
+    hyprWinProc.targetOutput = root.captureOutputName
+    if (hyprWinProc.running) hyprWinProc.running = false
+    hyprWinProc.running = true
+  }
+
+  function _beginReopenFlow(validHistoryPng) {
+    var screenObj = _pickTargetScreen()
+    if (!screenObj) {
+      _notifyError(strings.t("error.noScreen"))
+      dismiss()
+      return
+    }
+    root.captureScreen = screenObj
+    root.captureOutputName = Model.sanitizeOutputName(screenObj.name)
+    root.captureMode = "fullscreen"
+    _resetInteractiveUi()
+    _clearAnnotationsAll()
+    root.beautifyEnabled = false
+    root.reopenSourcePath = validHistoryPng
+    root.phase = "capturing"
+    if (root.tempDir) {
+      _copyReopenIntoSession()
+    } else if (!mktempProc.running) {
+      mktempProc.running = true
+    }
+  }
+
+  function _copyReopenIntoSession() {
+    if (!root.tempDir || !root.reopenSourcePath) return
+    root.captureSeq += 1
+    var nextPath = root.tempDir + "/capture-" + String(root.captureSeq) + ".png"
+    reopenCopyProc.targetPath = nextPath
+    reopenCopyProc.token = root.sessionToken
+    reopenCopyProc.command = ["cp", "--", root.reopenSourcePath, nextPath]
+    reopenCopyProc.running = true
+  }
+
+  function _recordSessionHistory(pngPath, actionKind) {
+    if (!pngPath || !root.historyDir) return
+    var now = new Date()
+    var stamp = String(now.getTime())
+    var fileName = "snip-" + stamp + "-" + String(root.captureSeq) + ".png"
+    var destPath = root.historyDir + "/" + fileName
+    var cleanDest = Model.sanitizeHistoryPath(destPath, root.historyDir)
+    if (!cleanDest) return
+    var hh = Model.pad2(now.getHours())
+    var mm = Model.pad2(now.getMinutes())
+    var res = Model.appendHistoryEntry(root.historyEntries, {
+      id: stamp + "-" + String(root.captureSeq),
+      path: cleanDest,
+      width: root.cropW,
+      height: root.cropH,
+      timestamp: hh + ":" + mm,
+      action: actionKind === "save" ? "save" : "copy"
+    }, root.historyDir)
+    root.historyEntries = res.entries
+    var manifestJson = JSON.stringify(res.entries)
+    var args = [
+      "bash", "-c",
+      'set -e; mkdir -p -m 0700 -- "$1"; chmod 0700 -- "$1" 2>/dev/null || true; cp -- "$2" "$3"; chmod 0600 -- "$3"; tmp=$(mktemp -- "$1/.hist.XXXXXX"); printf "%s" "$4" > "$tmp"; chmod 0600 -- "$tmp"; mv -f -- "$tmp" "$1/history.json"; shift 4; for old in "$@"; do [[ -n "$old" ]] && rm -f -- "$old"; done',
+      "_", root.historyDir, pngPath, cleanDest, manifestJson
+    ]
+    for (var i = 0; i < res.evicted.length; i++) {
+      args.push(res.evicted[i])
+    }
+    Quickshell.execDetached(args)
   }
 
   function _beginChooseFolderFlow() {
@@ -371,10 +510,77 @@ Item {
     root.drawMode = !root.drawMode
     if (!root.drawMode) {
       annotationBar.closeCustomColor()
+      closeTextInput()
       root.activeStroke = null
       root.drawCursorInside = false
       _repaintStrokeCanvases()
     }
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function setDrawTool(toolId) {
+    var clean = Model.sanitizeDrawTool(toolId)
+    if (clean !== "text" && root.textInputOpen) closeTextInput()
+    root.drawTool = clean
+    if (!root.drawMode && root.phase === "preview") root.drawMode = true
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function toggleBeautify() {
+    closeContextMenu()
+    if (root.phase !== "preview") return
+    root.beautifyEnabled = !root.beautifyEnabled
+    root.croppedCacheKey = ""
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function setBeautifyPreset(presetId) {
+    root.beautifyPreset = Model.sanitizeBeautifyPreset(presetId)
+    root.croppedCacheKey = ""
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function openTextInput(localX, localY) {
+    var pt = Model.paintedToImagePoint(
+      localX, localY, strokeCanvas.width, strokeCanvas.height,
+      root.cropX, root.cropY, root.cropW, root.cropH)
+    root.textInputLocalX = Model.clamp(localX, 4, Math.max(4, strokeCanvas.width - 180))
+    root.textInputLocalY = Model.clamp(localY - 12, 4, Math.max(4, strokeCanvas.height - 34))
+    root.textInputImgX = pt.x
+    root.textInputImgY = pt.y
+    inlineTextField.text = ""
+    root.textInputOpen = true
+    Qt.callLater(function() { inlineTextField.forceActiveFocus() })
+  }
+
+  function commitTextInput() {
+    var txt = Model.sanitizeAnnotationText(inlineTextField.text)
+    root.textInputOpen = false
+    if (txt && root.strokes.length < Model.MAX_STROKES) {
+      var pixelWidth = Math.max(1, root.brushSize * previewLayer.displayScale)
+      _pushUndoSnapshot(root.strokes)
+      var next = root.strokes.slice()
+      next.push({
+        tool: "text",
+        color: Model.sanitizeHexColor(root.brushColor, Model.DEFAULT_BRUSH_COLOR),
+        width: pixelWidth,
+        straight: false,
+        text: txt,
+        points: [{ x: root.textInputImgX, y: root.textInputImgY }]
+      })
+      root.strokes = next
+      root.redoHistory = []
+      root.strokeRevision += 1
+      _repaintStrokeCanvases()
+    }
+    inlineTextField.text = ""
+    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+  }
+
+  function closeTextInput() {
+    if (!root.textInputOpen) return
+    root.textInputOpen = false
+    inlineTextField.text = ""
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
@@ -401,12 +607,38 @@ Item {
 
   function beginStroke(localX, localY, isShift) {
     if (root.strokes.length >= Model.MAX_STROKES) return
-    if (Model.countStrokePoints(root.strokes) >= Model.MAX_TOTAL_POINTS) return
+    var tool = Model.sanitizeDrawTool(root.drawTool)
+    if (tool === "text") {
+      if (root.textInputOpen && Model.sanitizeAnnotationText(inlineTextField.text)) {
+        commitTextInput()
+      }
+      openTextInput(localX, localY)
+      return
+    }
     var pt = Model.paintedToImagePoint(
       localX, localY, strokeCanvas.width, strokeCanvas.height,
       root.cropX, root.cropY, root.cropW, root.cropH)
     var pixelWidth = Math.max(1, root.brushSize * previewLayer.displayScale)
+    if (tool === "step") {
+      _pushUndoSnapshot(root.strokes)
+      var next = root.strokes.slice()
+      next.push({
+        tool: "step",
+        color: Model.sanitizeHexColor(root.brushColor, Model.DEFAULT_BRUSH_COLOR),
+        width: pixelWidth,
+        straight: false,
+        stepNumber: Model.nextStepNumber(root.strokes),
+        points: [pt]
+      })
+      root.strokes = next
+      root.redoHistory = []
+      root.strokeRevision += 1
+      _repaintStrokeCanvases()
+      return
+    }
+    if (Model.countStrokePoints(root.strokes) >= Model.MAX_TOTAL_POINTS) return
     root.activeStroke = {
+      tool: tool,
       color: Model.sanitizeHexColor(root.brushColor, Model.DEFAULT_BRUSH_COLOR),
       width: pixelWidth,
       straight: isShift === true,
@@ -421,6 +653,22 @@ Item {
     var pt = Model.paintedToImagePoint(
       localX, localY, strokeCanvas.width, strokeCanvas.height,
       root.cropX, root.cropY, root.cropW, root.cropH)
+    var tool = st.tool || "pen"
+    if (tool === "arrow" || tool === "rect" || tool === "blur") {
+      if (tool === "rect" && isShift) {
+        var dx = pt.x - st.points[0].x
+        var dy = pt.y - st.points[0].y
+        var side = Math.max(Math.abs(dx), Math.abs(dy))
+        pt = {
+          x: st.points[0].x + (dx >= 0 ? side : -side),
+          y: st.points[0].y + (dy >= 0 ? side : -side)
+        }
+      }
+      if (st.points.length === 1) st.points.push(pt)
+      else st.points[1] = pt
+      _repaintStrokeCanvases()
+      return
+    }
     st.straight = isShift === true
     if (st.straight) {
       if (st.points.length === 1) st.points.push(pt)
@@ -442,13 +690,29 @@ Item {
       root.activeStroke = null
       return
     }
-    // Collapse straight-line stroke to its two endpoints so serialization is minimal.
-    var pts = st.straight && st.points.length > 2
+    var tool = st.tool || "pen"
+    if ((tool === "arrow" || tool === "rect" || tool === "blur") && st.points.length < 2) {
+      root.activeStroke = null
+      _repaintStrokeCanvases()
+      return
+    }
+    if (tool === "blur" && st.points.length >= 2) {
+      var bdx = Math.abs(st.points[1].x - st.points[0].x)
+      var bdy = Math.abs(st.points[1].y - st.points[0].y)
+      if (bdx < 4 || bdy < 4) {
+        root.activeStroke = null
+        _repaintStrokeCanvases()
+        return
+      }
+    }
+    // Collapse two-endpoint tools cleanly so serialization is minimal.
+    var pts = (st.straight || tool === "arrow" || tool === "rect" || tool === "blur") && st.points.length > 2
       ? [st.points[0], st.points[st.points.length - 1]]
       : st.points.slice()
     _pushUndoSnapshot(root.strokes)
     var next = root.strokes.slice()
     next.push({
+      tool: tool,
       color: st.color,
       width: st.width,
       straight: st.straight === true,
@@ -498,53 +762,13 @@ Item {
     _repaintStrokeCanvases()
   }
 
-  // Shared midpoint quadratic Bezier renderer matching Model.buildMagickMvg.
+  // Shared Canvas 2D annotation painter (delegates to AnnotationPainter.js).
   function _paintStrokes(ctx, canvasW, canvasH, originX, originY, viewW, viewH, includeActive) {
-    ctx.clearRect(0, 0, canvasW, canvasH)
-    if (canvasW <= 0 || canvasH <= 0 || viewW <= 0 || viewH <= 0) return
-    var sx = canvasW / viewW
-    var sy = canvasH / viewH
-    var sw = (sx + sy) / 2
-    ctx.lineCap = "round"
-    ctx.lineJoin = "round"
-
-    var drawOne = function(st) {
-      if (!st || !st.points || st.points.length === 0) return
-      var pts = st.points
-      var color = Model.sanitizeHexColor(st.color, Model.DEFAULT_BRUSH_COLOR)
-      var lineW = Math.max(1, (Number(st.width) || 2) * sw)
-      var x0 = (pts[0].x - originX) * sx
-      var y0 = (pts[0].y - originY) * sy
-
-      ctx.beginPath()
-      if (pts.length === 1) {
-        ctx.fillStyle = color
-        ctx.arc(x0, y0, Math.max(0.75, lineW / 2), 0, Math.PI * 2)
-        ctx.fill()
-        return
-      }
-      ctx.strokeStyle = color
-      ctx.lineWidth = lineW
-      ctx.moveTo(x0, y0)
-      if (pts.length === 2 || st.straight === true) {
-        var last = pts[pts.length - 1]
-        ctx.lineTo((last.x - originX) * sx, (last.y - originY) * sy)
-      } else {
-        for (var k = 1; k < pts.length - 1; k++) {
-          var cx = (pts[k].x - originX) * sx
-          var cy = (pts[k].y - originY) * sy
-          var nx = (pts[k + 1].x - originX) * sx
-          var ny = (pts[k + 1].y - originY) * sy
-          ctx.quadraticCurveTo(cx, cy, (cx + nx) / 2, (cy + ny) / 2)
-        }
-        var end = pts[pts.length - 1]
-        ctx.lineTo((end.x - originX) * sx, (end.y - originY) * sy)
-      }
-      ctx.stroke()
-    }
-
-    for (var i = 0; i < root.strokes.length; i++) drawOne(root.strokes[i])
-    if (includeActive && root.activeStroke) drawOne(root.activeStroke)
+    Painter.paintAll(
+      ctx, canvasW, canvasH, originX, originY, viewW, viewH,
+      root.strokes, includeActive ? root.activeStroke : null,
+      Commons.Style.font.family
+    )
   }
 
   function _beginCaptureFlow(mode, delaySec) {
@@ -559,6 +783,8 @@ Item {
     root.captureMode = mode === "fullscreen" ? "fullscreen" : "region"
     _resetInteractiveUi()
     _clearAnnotationsAll()
+    root.windowSnapActive = (mode === "window") ? true : root.windowSnap
+    root.beautifyEnabled = root.beautifyDefault
 
     var delay = Math.max(0, Math.round(Number(delaySec) || 0))
     if (delay > 0) {
@@ -567,6 +793,7 @@ Item {
       countdownTimer.restart()
       Qt.callLater(function() { countdownKeys.forceActiveFocus() })
     } else {
+      if (root.captureMode === "region") _queryHyprlandWindows()
       _scheduleGrimCapture(65)
     }
   }
@@ -589,6 +816,9 @@ Item {
 
   function _runGrim() {
     if (!root.tempDir || root.phase !== "capturing") return
+    if (root.captureMode === "region" && root.windowSnapActive && root.detectedWindows.length === 0) {
+      _queryHyprlandWindows()
+    }
     var prevCapture = root.captureImagePath
     var prevCrop = root.croppedCachePath
     root.captureSeq += 1
@@ -679,6 +909,7 @@ Item {
       + String(root.cropX) + "," + String(root.cropY) + ","
       + String(root.cropW) + "," + String(root.cropH)
       + ":r" + String(root.strokeRevision)
+      + ":b" + (root.beautifyEnabled ? root.beautifyPreset : "0")
   }
 
   function _enterPreviewFromSelection() {
@@ -864,16 +1095,51 @@ Item {
     _prepareCropThen("saveAs")
   }
 
+  function requestOcrCopy() {
+    closeContextMenu()
+    if (root.busyAction || !root.tesseractAvailable || !root.captureImagePath || !root.tempDir) return
+    if (root.phase === "selecting") _updatePixelCropFromSelection()
+    if (root.cropW <= 0 || root.cropH <= 0) return
+    root.busyAction = true
+    root.pendingAction = "ocr"
+    var pixelRect = { x: root.cropX, y: root.cropY, width: root.cropW, height: root.cropH }
+    var fullCrop = Model.isFullImageCrop(pixelRect, root.imagePixelW, root.imagePixelH)
+    if (fullCrop) {
+      _runTesseractOn(root.captureImagePath)
+      return
+    }
+    var geom = Model.magickCropGeometry(pixelRect)
+    if (!geom) {
+      _setErrorStatus(strings.t("error.ocr"))
+      return
+    }
+    var ocrPng = root.tempDir + "/ocr-" + String(root.captureSeq) + ".png"
+    ocrCropProc.targetPath = ocrPng
+    ocrCropProc.token = root.sessionToken
+    ocrCropProc.command = ["magick", "png:" + root.captureImagePath, "-crop", geom, "+repage", "png:" + ocrPng]
+    ocrCropProc.running = true
+  }
+
+  function _runTesseractOn(pngPath) {
+    ocrProc.token = root.sessionToken
+    ocrProc.command = ["tesseract", pngPath, "stdout", "--psm", "6"]
+    ocrProc.running = true
+  }
+
   function _prepareCropThen(action) {
     if (!root.captureImagePath || !root.tempDir) return
+    if (root.textInputOpen) commitTextInput()
     root.busyAction = true
     root.pendingAction = action
     var pixelRect = { x: root.cropX, y: root.cropY, width: root.cropW, height: root.cropH }
     var fullCrop = Model.isFullImageCrop(pixelRect, root.imagePixelW, root.imagePixelH)
     var mvgText = Model.buildMagickMvg(root.strokes, root.cropX, root.cropY, root.cropW, root.cropH)
-    var hasDrawings = mvgText.length > 0
+    var blurRegions = Model.collectBlurRegions(root.strokes, root.cropX, root.cropY, root.cropW, root.cropH)
+    var textAnnots = Model.collectTextAnnotations(root.strokes, root.cropX, root.cropY, root.cropW, root.cropH)
+    var hasMvg = mvgText.length > 0
+    var hasEffects = hasMvg || blurRegions.length > 0 || textAnnots.length > 0 || root.beautifyEnabled
 
-    if (fullCrop && !hasDrawings) {
+    if (fullCrop && !hasEffects) {
       _dispatchReadyPng(root.captureImagePath)
       return
     }
@@ -891,25 +1157,31 @@ Item {
     }
 
     var outPath = root.tempDir + "/snip-" + String(root.captureSeq)
-      + "-r" + String(root.strokeRevision) + "-"
+      + "-r" + String(root.strokeRevision)
+      + (root.beautifyEnabled ? ("-b" + root.beautifyPreset) : "") + "-"
       + String(root.cropX) + "_" + String(root.cropY) + "_"
       + String(root.cropW) + "x" + String(root.cropH) + ".png"
 
     if (root.croppedCachePath && root.croppedCachePath !== outPath)
       Quickshell.execDetached(["rm", "-f", "--", root.croppedCachePath])
 
-    if (!hasDrawings) {
-      cropProc.hasDrawings = false
+    if (!hasMvg) {
+      cropProc.hasDrawings = hasEffects
       cropProc.targetPath = outPath
       cropProc.cacheKey = key
       cropProc.token = root.sessionToken
-      cropProc.command = [
-        "magick",
-        "png:" + root.captureImagePath,
-        "-crop", geom,
-        "+repage",
-        "png:" + outPath
-      ]
+      cropProc.command = Model.buildMagickExportArgs(root.captureImagePath, outPath, {
+        fullCrop: fullCrop,
+        geom: geom,
+        cropW: root.cropW,
+        cropH: root.cropH,
+        blurRegions: blurRegions,
+        mvgPath: "",
+        textAnnotations: textAnnots,
+        fontPath: root.exportFontPath,
+        beautify: root.beautifyEnabled,
+        beautifyPreset: root.beautifyPreset
+      })
       cropProc.running = true
       return
     }
@@ -925,12 +1197,15 @@ Item {
     mvgFile.pendingOutPath = outPath
     mvgFile.pendingCacheKey = key
     mvgFile.pendingMvgPath = mvgPath
+    mvgFile.pendingBlurRegions = blurRegions
+    mvgFile.pendingTextAnnots = textAnnots
     mvgFile.token = root.sessionToken
     mvgFile.path = mvgPath
     mvgFile.setText(mvgText)
   }
 
   function _dispatchReadyPng(pngPath) {
+    root.lastReadyPngPath = pngPath
     var action = root.pendingAction
     if (action === "copy") {
       copyProc.token = root.sessionToken
@@ -988,6 +1263,7 @@ Item {
     root.statusTone = "success"
     root.statusMessage = Model.sanitizePlainText(message)
     root.justCopied = kind === "copy"
+    root.justCopiedOcr = kind === "ocr"
     root.justSaved = kind === "save"
     feedbackTimer.restart()
   }
@@ -998,6 +1274,7 @@ Item {
     root.statusTone = "error"
     root.statusMessage = Model.sanitizePlainText(message)
     root.justCopied = false
+    root.justCopiedOcr = false
     root.justSaved = false
     _notifyError(message)
   }
@@ -1046,18 +1323,27 @@ Item {
         { kind: "sep" },
         { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
       ]
-    : [
-        { kind: "item", id: "copy",       icon: "󰆏", label: strings.t("context.copy"),       shortcut: "Ctrl+C" },
-        { kind: "item", id: "save",       icon: "󰆓", label: strings.t("context.save"),       shortcut: "Ctrl+S" },
-        { kind: "item", id: "saveAs",     icon: "󰝰", label: strings.t("context.saveAs"),     shortcut: "Ctrl+Shift+S" },
-        { kind: "sep" },
-        { kind: "item", id: "draw",       icon: "󰏫", label: root.drawMode ? strings.t("context.stopDraw") : strings.t("context.draw"), shortcut: "D" },
-        { kind: "item", id: "recrop",     icon: "󰆞", label: strings.t("context.recrop"),     shortcut: "R" },
-        { kind: "item", id: "newSnip",    icon: "󰐕", label: strings.t("context.newSnip"),    shortcut: "N" },
-        { kind: "item", id: "fullscreen", icon: "󰊓", label: strings.t("context.fullscreen"), shortcut: "F" },
-        { kind: "sep" },
-        { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
-      ]
+    : (function() {
+        var items = [
+          { kind: "item", id: "copy",       icon: "󰆏", label: strings.t("context.copy"),       shortcut: "Ctrl+C" }
+        ]
+        if (root.tesseractAvailable) {
+          items.push({ kind: "item", id: "ocr", icon: "󱄽", label: strings.t("context.ocr"), shortcut: "O" })
+        }
+        items.push(
+          { kind: "item", id: "save",       icon: "󰆓", label: strings.t("context.save"),       shortcut: "Ctrl+S" },
+          { kind: "item", id: "saveAs",     icon: "󰝰", label: strings.t("context.saveAs"),     shortcut: "Ctrl+Shift+S" },
+          { kind: "sep" },
+          { kind: "item", id: "draw",       icon: "󰏫", label: root.drawMode ? strings.t("context.stopDraw") : strings.t("context.draw"), shortcut: "D" },
+          { kind: "item", id: "beautify",   icon: "󰹉", label: root.beautifyEnabled ? strings.t("context.beautifyOff") : strings.t("context.beautifyOn"), shortcut: "G" },
+          { kind: "item", id: "recrop",     icon: "󰆞", label: strings.t("context.recrop"),     shortcut: "R" },
+          { kind: "item", id: "newSnip",    icon: "󰐕", label: strings.t("context.newSnip"),    shortcut: "N" },
+          { kind: "item", id: "fullscreen", icon: "󰊓", label: strings.t("context.fullscreen"), shortcut: "F" },
+          { kind: "sep" },
+          { kind: "item", id: "close",      icon: "󰅖", label: strings.t("context.close"),      shortcut: "Esc" }
+        )
+        return items
+      })()
 
   function _moveMenuHighlight(step) {
     var list = root.contextEntries
@@ -1075,9 +1361,11 @@ Item {
   function _triggerContextAction(actionId) {
     closeContextMenu()
     if (actionId === "copy") requestCopy()
+    else if (actionId === "ocr") requestOcrCopy()
     else if (actionId === "save") requestQuickSave()
     else if (actionId === "saveAs") openSaveAs(true)
     else if (actionId === "draw") toggleDrawMode()
+    else if (actionId === "beautify") toggleBeautify()
     else if (actionId === "recrop") enterRecrop()
     else if (actionId === "done") _enterPreviewFromSelection()
     else if (actionId === "newSnip") startNewCapture("region")
@@ -1122,6 +1410,7 @@ Item {
     running: false
     onTriggered: {
       root.justCopied = false
+      root.justCopiedOcr = false
       root.justSaved = false
     }
   }
@@ -1167,6 +1456,131 @@ Item {
     }
   }
 
+  // Detect optional tesseract (OCR) & a valid TrueType bold font for ImageMagick `-annotate`.
+  Process {
+    id: envProbeProc
+    property var collected: []
+    command: [
+      "bash", "-c",
+      'command -v tesseract >/dev/null 2>&1 && echo "1" || echo "0"; fc-match -f "%{file}\\n" sans:bold 2>/dev/null || echo ""'
+    ]
+    stdout: SplitParser {
+      onRead: function(line) { envProbeProc.collected.push(line) }
+    }
+    onExited: function() {
+      var list = envProbeProc.collected || []
+      root.tesseractAvailable = String(list[0] || "").trim() === "1"
+      var fp = String(list[1] || "").trim()
+      root.exportFontPath = (fp.charAt(0) === "/" && fp.indexOf("..") === -1) ? fp : ""
+      root.envProbed = true
+    }
+  }
+
+  FileView {
+    id: historyReadFile
+    path: root.historyManifestPath
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.historyEntries = Model.parseHistoryManifest(text(), root.historyDir)
+    onLoadFailed: root.historyEntries = []
+  }
+
+  // Query active monitor windows from Hyprland for click-to-snap window capture.
+  Process {
+    id: hyprWinProc
+    property int token: 0
+    property string targetOutput: ""
+    command: [
+      "bash", "-c",
+      'printf "%s\\n---SNIP-SPLIT---\\n%s\\n" "$(hyprctl clients -j 2>/dev/null || echo "[]")" "$(hyprctl monitors -j 2>/dev/null || echo "[]")"'
+    ]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        if (hyprWinProc.token !== root.sessionToken) return
+        var parts = String(text || "").split("\n---SNIP-SPLIT---\n")
+        if (parts.length !== 2) return
+        root.detectedWindows = Model.parseHyprlandWindows(parts[0], parts[1], hyprWinProc.targetOutput)
+      }
+    }
+  }
+
+  Process {
+    id: reopenCopyProc
+    property string targetPath: ""
+    property int token: 0
+    onExited: function(code) {
+      if (token !== root.sessionToken) return
+      if (code !== 0 || !targetPath) {
+        root._notifyError(strings.t("error.capture"))
+        root.dismiss()
+        return
+      }
+      root.captureImagePath = targetPath
+      if (frozenImage.status === Image.Ready) root._onFrozenImageLoaded()
+    }
+  }
+
+  Process {
+    id: ocrCropProc
+    property string targetPath: ""
+    property int token: 0
+    onExited: function(code) {
+      if (token !== root.sessionToken) return
+      if (code !== 0 || !targetPath) {
+        root._setErrorStatus(strings.t("error.ocr"))
+        return
+      }
+      root._runTesseractOn(targetPath)
+    }
+  }
+
+  Process {
+    id: ocrProc
+    property int token: 0
+    property string extracted: ""
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: ocrProc.extracted = Model.cleanOcrText(text)
+    }
+    onRunningChanged: if (running) extracted = ""
+    onExited: function(code) {
+      if (token !== root.sessionToken) return
+      if (code !== 0) {
+        root._setErrorStatus(strings.t("error.ocr"))
+        return
+      }
+      if (!extracted) {
+        root._setErrorStatus(strings.t("error.ocrEmpty"))
+        return
+      }
+      ocrCopyProc.token = token
+      ocrCopyProc.charCount = extracted.length
+      ocrCopyProc.command = ["wl-copy", "--", extracted]
+      ocrCopyProc.running = true
+    }
+  }
+
+  Process {
+    id: ocrCopyProc
+    property int token: 0
+    property int charCount: 0
+    onExited: function(code) {
+      if (token !== root.sessionToken) return
+      if (code !== 0) {
+        root._setErrorStatus(strings.t("error.copy"))
+        return
+      }
+      var cStr = Commons.I18n.formatNumber(charCount)
+      root._setSuccessStatus(strings.tn("status.ocrCopied", charCount).arg(cStr), "ocr")
+      root._sendNotification(
+        strings.t("notify.ocrTitle"),
+        strings.tn("notify.ocrBody", charCount).arg(cStr)
+      )
+      if (root.closeAfterCopy) autoCloseTimer.restart()
+    }
+  }
+
   Process {
     id: mktempProc
     command: ["mktemp", "-d", "-t", "omarchy-snippet.XXXXXX"]
@@ -1181,7 +1595,10 @@ Item {
     onExited: function(code) {
       if (code === 0 && createdDir) {
         root.tempDir = createdDir
-        if (root.phase === "capturing") root._runGrim()
+        if (root.phase === "capturing") {
+          if (root.reopenSourcePath) root._copyReopenIntoSession()
+          else root._runGrim()
+        }
         else root._cleanupTempDir()
       } else {
         root._notifyError(strings.t("error.tempDir"))
@@ -1219,25 +1636,27 @@ Item {
     property string pendingOutPath: ""
     property string pendingCacheKey: ""
     property string pendingMvgPath: ""
+    property var pendingBlurRegions: []
+    property var pendingTextAnnots: []
     property int token: 0
     onSaved: {
       if (token !== root.sessionToken || !root.busyAction) return
-      var args = ["magick", "png:" + root.captureImagePath]
-      if (!pendingFullCrop) {
-        args.push("-crop")
-        args.push(pendingGeom)
-        args.push("+repage")
-      }
-      args.push("-draw")
-      args.push("@" + pendingMvgPath)
-      args.push("-depth")
-      args.push("8")
-      args.push("png:" + pendingOutPath)
       cropProc.hasDrawings = true
       cropProc.targetPath = pendingOutPath
       cropProc.cacheKey = pendingCacheKey
       cropProc.token = token
-      cropProc.command = args
+      cropProc.command = Model.buildMagickExportArgs(root.captureImagePath, pendingOutPath, {
+        fullCrop: pendingFullCrop,
+        geom: pendingGeom,
+        cropW: root.cropW,
+        cropH: root.cropH,
+        blurRegions: pendingBlurRegions,
+        mvgPath: pendingMvgPath,
+        textAnnotations: pendingTextAnnots,
+        fontPath: root.exportFontPath,
+        beautify: root.beautifyEnabled,
+        beautifyPreset: root.beautifyPreset
+      })
       cropProc.running = true
     }
     onSaveFailed: {
@@ -1278,6 +1697,7 @@ Item {
       if (root.phase === "selecting") {
         root._enterPreviewFromSelection()
       }
+      root._recordSessionHistory(root.lastReadyPngPath, "copy")
       root._setSuccessStatus(strings.t("status.copied").arg(wStr).arg(hStr), "copy")
       root._sendNotification(
         strings.t("notify.copiedTitle"),
@@ -1343,6 +1763,7 @@ Item {
       if (root.phase === "selecting") {
         root._enterPreviewFromSelection()
       }
+      root._recordSessionHistory(root.lastReadyPngPath || capturedPath, "save")
       root._setSuccessStatus(strings.t("status.saved").arg(name), "save")
       root._sendNotification(
         strings.t("notify.savedTitle"),
@@ -1475,10 +1896,10 @@ Item {
     Item {
       id: keyCatcher
       anchors.fill: parent
-      focus: !root.saveAsOpen && !standaloneFolderPicker.newFolderOpen && !annotationBar.inputActive
+      focus: !root.saveAsOpen && !standaloneFolderPicker.newFolderOpen && !annotationBar.inputActive && !root.textInputOpen
 
       Keys.onPressed: function(event) {
-        if (annotationBar.inputActive) return
+        if (annotationBar.inputActive || root.textInputOpen) return
         if (root.phase === "chooseFolder") {
           if (event.key === Qt.Key_Escape) {
             if (standaloneFolderPicker.newFolderOpen) standaloneFolderPicker.closeNewFolder()
@@ -1554,6 +1975,11 @@ Item {
           } else if (event.key === Qt.Key_N && !shift) {
             root.startNewCapture("region")
             event.accepted = true
+          } else if (event.key === Qt.Key_W && !ctrl) {
+            root.windowSnapActive = !root.windowSnapActive
+            if (root.windowSnapActive && root.detectedWindows.length === 0) root._queryHyprlandWindows()
+            if (!root.windowSnapActive) root.hoveredWindow = null
+            event.accepted = true
           }
         } else if (root.phase === "preview") {
           if (ctrl && event.key === Qt.Key_C) {
@@ -1577,6 +2003,26 @@ Item {
           } else if (event.key === Qt.Key_D && !ctrl) {
             root.toggleDrawMode()
             event.accepted = true
+          } else if (event.key === Qt.Key_O && !ctrl && root.tesseractAvailable) {
+            root.requestOcrCopy()
+            event.accepted = true
+          } else if (event.key === Qt.Key_G && !ctrl) {
+            root.toggleBeautify()
+            event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_P) {
+            root.setDrawTool("pen"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_A) {
+            root.setDrawTool("arrow"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_B) {
+            root.setDrawTool("rect"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_H) {
+            root.setDrawTool("highlighter"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_X) {
+            root.setDrawTool("blur"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_E) {
+            root.setDrawTool("step"); event.accepted = true
+          } else if (root.drawMode && !ctrl && event.key === Qt.Key_T) {
+            root.setDrawTool("text"); event.accepted = true
           } else if (root.drawMode && event.key === Qt.Key_BracketLeft && !ctrl) {
             root.stepBrushSize(-1)
             event.accepted = true
@@ -1661,6 +2107,55 @@ Item {
         color: selectLayer.scrimColor
       }
 
+      // Click-to-snap Hyprland window highlight preview while hovering before dragging
+      Rectangle {
+        id: snapHighlight
+        visible: selectLayer.showGuides && root.windowSnapActive && root.hoveredWindow !== null
+        x: root.hoveredWindow ? root.hoveredWindow.x : 0
+        y: root.hoveredWindow ? root.hoveredWindow.y : 0
+        width: root.hoveredWindow ? root.hoveredWindow.width : 0
+        height: root.hoveredWindow ? root.hoveredWindow.height : 0
+        color: Commons.Util.alpha(Commons.Color.accent, 0.14)
+        border.width: Math.max(2, Commons.Style.space(2))
+        border.color: Commons.Color.accent
+
+        Rectangle {
+          visible: root.hoveredWindow !== null && root.hoveredWindow.title !== ""
+          anchors.left: parent.left
+          anchors.top: parent.top
+          anchors.margins: Commons.Style.spacing.md
+          radius: Commons.Style.cornerRadius
+          color: Commons.Util.alpha(Commons.Color.popups.background, 0.92)
+          border.width: 1
+          border.color: Commons.Color.accent
+          width: Math.min(parent.width - Commons.Style.spacing.lg * 2, snapTitleRow.implicitWidth + Commons.Style.spacing.lg * 2)
+          height: snapTitleRow.implicitHeight + Commons.Style.spacing.sm * 2
+
+          Row {
+            id: snapTitleRow
+            anchors.centerIn: parent
+            spacing: Commons.Style.spacing.sm
+            PlainText {
+              text: "󰖯"
+              color: Commons.Color.accent
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.caption
+              anchors.verticalCenter: parent.verticalCenter
+            }
+            PlainText {
+              text: root.hoveredWindow ? (root.hoveredWindow.title + " · " + root.hoveredWindow.width + "×" + root.hoveredWindow.height) : ""
+              color: Commons.Color.popups.text
+              font.family: Commons.Style.font.family
+              font.pixelSize: Commons.Style.font.caption
+              font.bold: true
+              elide: Text.ElideRight
+              width: Math.min(implicitWidth, Commons.Style.space(320))
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+        }
+      }
+
       // Whisper-quiet crosshair alignment guides before dragging begins
       Rectangle {
         visible: selectLayer.showGuides
@@ -1722,6 +2217,9 @@ Item {
           root.hoverX = mouse.x
           root.hoverY = mouse.y
           root.pointerInside = true
+          if (!root.isDragging && !root.adjustMode && root.windowSnapActive) {
+            root.hoveredWindow = Model.hitTestWindow(root.detectedWindows, mouse.x, mouse.y)
+          }
           if (!root.isDragging || root.activeHandle !== "new") return
           var r = Model.normalizeRect(
             root.dragAnchorX, root.dragAnchorY, mouse.x, mouse.y,
@@ -1744,6 +2242,14 @@ Item {
           root.selW = r.width
           root.selH = r.height
           if (Model.isUsableSelection(r)) {
+            root._enterPreviewFromSelection()
+          } else if (root.windowSnapActive && root.hoveredWindow) {
+            // Single-click inside a highlighted Hyprland window snaps straight to it
+            root.selX = root.hoveredWindow.x
+            root.selY = root.hoveredWindow.y
+            root.selW = root.hoveredWindow.width
+            root.selH = root.hoveredWindow.height
+            root.hasSelection = true
             root._enterPreviewFromSelection()
           } else {
             root.hasSelection = false
@@ -1957,10 +2463,28 @@ Item {
               visible: !root.adjustMode
               iconText: "󰩬"
               text: strings.t("select.region")
-              selected: true
+              selected: !root.windowSnapActive
               verticalPadding: Commons.Style.spacing.xs
               horizontalPadding: Commons.Style.spacing.lg
-              onClicked: {}
+              onClicked: {
+                root.windowSnapActive = false
+                root.hoveredWindow = null
+              }
+            }
+
+            Button {
+              visible: !root.adjustMode
+              iconText: "󰖯"
+              text: strings.t("select.windowSnap")
+              selected: root.windowSnapActive
+              tooltipText: Model.neutralizeMarkup(strings.t("select.windowSnapTip"))
+              verticalPadding: Commons.Style.spacing.xs
+              horizontalPadding: Commons.Style.spacing.lg
+              onClicked: {
+                root.windowSnapActive = !root.windowSnapActive
+                if (root.windowSnapActive && root.detectedWindows.length === 0) root._queryHyprlandWindows()
+                if (!root.windowSnapActive) root.hoveredWindow = null
+              }
             }
 
             Button {
@@ -2081,6 +2605,7 @@ Item {
       readonly property int chromeExtraH: toolbarRow.implicitHeight
         + statusRow.implicitHeight
         + (root.drawMode ? annotationBar.implicitHeight + Commons.Style.spacing.lg : 0)
+        + (root.beautifyEnabled ? beautifyBar.implicitHeight + Commons.Style.spacing.lg : 0)
         + (root.saveAsOpen ? saveAsBox.implicitHeight + Commons.Style.spacing.lg : 0)
         + Commons.Style.spacing.panelPadding * 2
         + Commons.Style.spacing.lg * 3
@@ -2199,7 +2724,7 @@ Item {
                 text: strings.t("preview.new")
                 tooltipText: Model.neutralizeMarkup(strings.t("preview.newTooltip"))
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: root.startNewCapture("region")
               }
 
@@ -2208,7 +2733,7 @@ Item {
                 text: strings.t("preview.recrop")
                 tooltipText: Model.neutralizeMarkup(strings.t("preview.recropTooltip"))
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: root.enterRecrop()
               }
 
@@ -2217,15 +2742,32 @@ Item {
                 text: strings.t("preview.draw")
                 selected: root.drawMode
                 active: !root.drawMode && root.strokes.length > 0
-                tooltipText: Model.neutralizeMarkup(
-                  root.strokes.length > 0
-                    ? strings.t("preview.drawTooltip") + " — "
-                      + strings.tn("draw.strokeCount", root.strokes.length)
-                          .arg(Commons.I18n.formatNumber(root.strokes.length))
-                    : strings.t("preview.drawTooltip"))
+                tooltipText: Model.neutralizeMarkup(root.strokes.length > 0 ? strings.t("preview.drawTooltip") + " — " + strings.tn("draw.strokeCount", root.strokes.length).arg(Commons.I18n.formatNumber(root.strokes.length)) : strings.t("preview.drawTooltip"))
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: root.toggleDrawMode()
+              }
+
+              Button {
+                iconText: "󰹉"
+                text: strings.t("preview.beautify")
+                selected: root.beautifyEnabled
+                tooltipText: Model.neutralizeMarkup(strings.t("preview.beautifyTooltip"))
+                verticalPadding: Commons.Style.spacing.xs
+                horizontalPadding: Commons.Style.spacing.md
+                onClicked: root.toggleBeautify()
+              }
+
+              Button {
+                visible: root.tesseractAvailable
+                iconText: root.justCopiedOcr ? "󰄬" : "󱄽"
+                text: strings.t("preview.ocr")
+                tooltipText: Model.neutralizeMarkup(strings.t("preview.ocrTooltip"))
+                active: root.justCopiedOcr
+                enabled: !root.busyAction
+                verticalPadding: Commons.Style.spacing.xs
+                horizontalPadding: Commons.Style.spacing.md
+                onClicked: root.requestOcrCopy()
               }
 
               Button {
@@ -2236,7 +2778,7 @@ Item {
                 active: root.justCopied
                 enabled: !root.busyAction
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: root.requestCopy()
               }
 
@@ -2248,7 +2790,7 @@ Item {
                 active: root.justSaved
                 enabled: !root.busyAction
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: root.requestQuickSave()
               }
 
@@ -2259,7 +2801,7 @@ Item {
                 selected: root.saveAsOpen
                 enabled: !root.busyAction
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.lg
+                horizontalPadding: Commons.Style.spacing.md
                 onClicked: {
                   if (root.saveAsOpen) root.closeSaveAs()
                   else root.openSaveAs(true)
@@ -2270,29 +2812,125 @@ Item {
                 iconText: "󰅖"
                 tooltipText: Model.neutralizeMarkup(strings.t("preview.closeTooltip"))
                 verticalPadding: Commons.Style.spacing.xs
-                horizontalPadding: Commons.Style.spacing.md
+                horizontalPadding: Commons.Style.spacing.sm
                 onClicked: root.dismiss()
               }
             }
           }
 
-          // ---- Optional inline drawing toolbar (color, thickness, undo/redo/clear)
+          // ---- Optional inline annotation toolbar (7 tools, colors, thickness, undo/redo/clear)
           AnnotationBar {
             id: annotationBar
             visible: root.drawMode
             Layout.fillWidth: true
             strings: root.i18nStrings
+            activeTool: root.drawTool
             brushColor: root.brushColor
             brushSize: root.brushSize
+            nextStep: root.nextStepNumber
             canUndo: root.undoHistory.length > 0
             canRedo: root.redoHistory.length > 0
             strokeCount: root.strokes.length
+            onToolPicked: function(tid) { root.setDrawTool(tid) }
             onColorPicked: function(hex) { root.setBrushColor(hex) }
             onSizePicked: function(px) { root.setBrushSize(px) }
             onUndoRequested: root.undoStroke()
             onRedoRequested: root.redoStroke()
             onClearRequested: root.clearStrokes()
             onFocusReturned: Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+          }
+
+          // ---- Optional inline Beautify backdrop preset strip
+          Rectangle {
+            id: beautifyBar
+            visible: root.beautifyEnabled
+            Layout.fillWidth: true
+            implicitHeight: visible ? (beautifyRow.implicitHeight + Commons.Style.spacing.sm * 2) : 0
+            radius: Commons.Style.cornerRadius
+            color: Commons.Util.alpha(Commons.Color.popups.text, 0.04)
+            border.width: 1
+            border.color: Commons.Util.alpha(Commons.Color.accent, 0.30)
+
+            RowLayout {
+              id: beautifyRow
+              anchors.fill: parent
+              anchors.leftMargin: Commons.Style.spacing.lg
+              anchors.rightMargin: Commons.Style.spacing.lg
+              spacing: Commons.Style.spacing.md
+
+              PlainText {
+                text: "󰹉  " + strings.t("beautify.backdropLabel")
+                color: Commons.Util.alpha(Commons.Color.popups.text, 0.78)
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                font.bold: true
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Row {
+                spacing: Commons.Style.spacing.xs
+                Layout.alignment: Qt.AlignVCenter
+                Repeater {
+                  model: Model.BEAUTIFY_PRESETS
+                  delegate: Rectangle {
+                    required property var modelData
+                    readonly property bool picked: root.beautifyPreset === modelData.id
+                    height: Commons.Style.space(22)
+                    width: presetLblRow.implicitWidth + Commons.Style.space(12)
+                    radius: Commons.Style.cornerRadius
+                    color: picked
+                      ? Commons.Style.selectedFillFor(Commons.Color.popups.text, Commons.Color.accent)
+                      : (bpMouse.containsMouse ? Commons.Style.hoverFill : "transparent")
+                    border.width: picked ? 1.5 : 1
+                    border.color: picked ? Commons.Color.accent : Commons.Util.alpha(Commons.Color.popups.text, 0.16)
+
+                    Row {
+                      id: presetLblRow
+                      anchors.centerIn: parent
+                      spacing: Commons.Style.space(5)
+                      Rectangle {
+                        width: Commons.Style.space(11)
+                        height: Commons.Style.space(11)
+                        radius: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        gradient: Gradient {
+                          GradientStop { position: 0.0; color: modelData.from }
+                          GradientStop { position: 1.0; color: modelData.to }
+                        }
+                        border.width: 1
+                        border.color: Qt.rgba(1, 1, 1, 0.25)
+                      }
+                      PlainText {
+                        text: modelData.label
+                        color: Commons.Color.popups.text
+                        font.family: Commons.Style.font.family
+                        font.pixelSize: Commons.Style.font.caption
+                        font.bold: picked
+                        anchors.verticalCenter: parent.verticalCenter
+                      }
+                    }
+
+                    MouseArea {
+                      id: bpMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.setBeautifyPreset(modelData.id)
+                    }
+                  }
+                }
+              }
+
+              Item { Layout.fillWidth: true }
+
+              PlainText {
+                text: strings.t("beautify.hint")
+                color: Commons.Util.alpha(Commons.Color.popups.text, 0.56)
+                font.family: Commons.Style.font.family
+                font.pixelSize: Commons.Style.font.caption
+                Layout.alignment: Qt.AlignVCenter
+              }
+            }
           }
 
           // ---- Optional inline Save As drawer with graphical FolderPicker
@@ -2560,10 +3198,39 @@ Item {
               }
             }
 
+            // Live Beautify gradient backdrop preview behind the screenshot
+            Rectangle {
+              id: beautifyBackdrop
+              visible: root.beautifyEnabled && previewImage.paintedWidth > 0 && previewImage.paintedHeight > 0
+              readonly property var presetObj: Model.findBeautifyPreset(root.beautifyPreset)
+              readonly property real padPx: Math.max(14, Math.min(36, Math.min(previewImage.paintedWidth, previewImage.paintedHeight) * 0.08))
+              x: Math.max(4, strokeCanvas.x - padPx)
+              y: Math.max(4, strokeCanvas.y - padPx)
+              width: Math.min(parent.width - 8, strokeCanvas.width + padPx * 2)
+              height: Math.min(parent.height - 8, strokeCanvas.height + padPx * 2)
+              radius: Math.max(6, Commons.Style.cornerRadius)
+              gradient: Gradient {
+                GradientStop { position: 0.0; color: beautifyBackdrop.presetObj.from }
+                GradientStop { position: 1.0; color: beautifyBackdrop.presetObj.to }
+              }
+              border.width: 1
+              border.color: Qt.rgba(1, 1, 1, 0.14)
+
+              // Soft drop shadow rectangle under the framed shot
+              Rectangle {
+                x: (strokeCanvas.x - beautifyBackdrop.x) + 2
+                y: (strokeCanvas.y - beautifyBackdrop.y) + 8
+                width: strokeCanvas.width - 4
+                height: strokeCanvas.height
+                radius: 8
+                color: Qt.rgba(0, 0, 0, 0.42)
+              }
+            }
+
             Image {
               id: previewImage
               anchors.fill: parent
-              anchors.margins: Commons.Style.spacing.lg
+              anchors.margins: root.beautifyEnabled ? Commons.Style.space(34) : Commons.Style.spacing.lg
               cache: false
               asynchronous: false
               smooth: true
@@ -2652,16 +3319,17 @@ Item {
 
               // Live scaled brush size preview ring under the pointer in Draw mode
               Rectangle {
-                visible: root.drawMode && root.drawCursorInside && !root.menuVisible && root.cropW > 0
+                visible: root.drawMode && (root.drawTool === "pen" || root.drawTool === "highlighter") && root.drawCursorInside && !root.menuVisible && !root.textInputOpen && root.cropW > 0
+                readonly property real toolMul: root.drawTool === "highlighter" ? 3.2 : 1.0
                 readonly property real visualDiam: Math.max(
                   6,
-                  Math.round(root.brushSize * previewLayer.displayScale * (strokeCanvas.width / Math.max(1, root.cropW))))
+                  Math.round(root.brushSize * toolMul * previewLayer.displayScale * (strokeCanvas.width / Math.max(1, root.cropW))))
                 width: visualDiam
                 height: visualDiam
                 radius: width / 2
                 x: Math.round(root.drawCursorX - width / 2)
                 y: Math.round(root.drawCursorY - height / 2)
-                color: Commons.Util.alpha(Qt.color(root.brushColor), 0.28)
+                color: Commons.Util.alpha(Qt.color(root.brushColor), root.drawTool === "highlighter" ? 0.24 : 0.28)
                 border.width: 1
                 border.color: root.brushColor
 
@@ -2672,6 +3340,33 @@ Item {
                   color: "transparent"
                   border.width: 1
                   border.color: Qt.rgba(0, 0, 0, 0.45)
+                }
+              }
+
+              // Inline floating text input for Text annotation tool (Enter commits, Esc cancels)
+              Rectangle {
+                visible: root.textInputOpen
+                x: root.textInputLocalX
+                y: root.textInputLocalY
+                width: Math.min(Math.max(Commons.Style.space(180), inlineTextField.implicitWidth + Commons.Style.space(22)), Math.max(Commons.Style.space(120), strokeCanvas.width - x - 4))
+                height: inlineTextField.implicitHeight + Commons.Style.space(4)
+                radius: Commons.Style.cornerRadius
+                color: Commons.Util.alpha(Commons.Color.popups.background, 0.94)
+                border.width: 1.5
+                border.color: root.brushColor
+
+                TextField {
+                  id: inlineTextField
+                  anchors.fill: parent
+                  anchors.margins: 2
+                  foreground: Commons.Color.popups.text
+                  placeholderText: strings.t("tool.textPlaceholder")
+                  maximumLength: Model.MAX_TEXT_LENGTH
+                  font.pixelSize: Commons.Style.font.bodySmall
+                  font.bold: true
+                  verticalPadding: Commons.Style.spacing.xxs
+                  onAccepted: root.commitTextInput()
+                  Keys.onEscapePressed: root.closeTextInput()
                 }
               }
             }

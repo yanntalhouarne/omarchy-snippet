@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.yanntalhouarne.omarchy-snippet",
   "name": "Snippet",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Yann Talhouarne",
   "license": "MIT",
-  "description": "Windows-style screenshot snipping tool with instant preview and right-click copy or save",
+  "description": "Freeze-screen screenshot & markup tool: region or window snap, arrows, blur redaction, OCR copy text, beautify frames, and recent snips history",
   "homepage": "https://github.com/yanntalhouarne/omarchy-snippet",
   "repository": "https://github.com/yanntalhouarne/omarchy-snippet",
   "kinds": [
@@ -18,7 +18,7 @@
   },
   "barWidget": {
     "displayName": "Snippet",
-    "description": "Capture a screen region and right-click to copy or save",
+    "description": "Capture regions or windows, annotate with arrows/blur/steps/text, copy text via OCR, and right-click to copy or save",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"
@@ -29,6 +29,8 @@
       "closeAfterCopy": false,
       "closeAfterSave": false,
       "includeCursor": false,
+      "windowSnap": true,
+      "beautifyDefault": false,
       "notifyOnAction": true
     },
     "schema": [
@@ -38,6 +40,20 @@
         "label": "Save directory",
         "description": "Optional directory where saved snippets are written. Leave empty to use OMARCHY_SCREENSHOT_DIR or your Screenshots folder.",
         "defaultValue": ""
+      },
+      {
+        "key": "windowSnap",
+        "type": "boolean",
+        "label": "Click-to-snap windows",
+        "description": "Highlight Hyprland windows under the pointer during region selection so a single click captures the window.",
+        "defaultValue": true
+      },
+      {
+        "key": "beautifyDefault",
+        "type": "boolean",
+        "label": "Beautify frame by default",
+        "description": "Wrap new captures with rounded corners, subtle padding, drop shadow, and a gradient backdrop.",
+        "defaultValue": false
       },
       {
         "key": "closeAfterCopy",
@@ -64,7 +80,7 @@
         "key": "notifyOnAction",
         "type": "boolean",
         "label": "Desktop notifications",
-        "description": "Send a transient notification after copying or saving a snippet.",
+        "description": "Send a transient notification after copying, OCR extraction, or saving a snippet.",
         "defaultValue": true
       }
     ]

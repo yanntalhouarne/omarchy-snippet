@@ -1,34 +1,40 @@
 # Omarchy Snippet
 
-A Windows Snipping Tool–style screenshot plugin for `omarchy-shell`. Click the scissors icon in the top-right bar (or trigger it from a Hyprland keybinding), drag to select a region on a frozen screen capture, and **right-click the preview** to quickly **Copy**, **Save**, or **Save as…**.
+A fast, native freeze-screen screenshot and markup plugin for `omarchy-shell`. Click the scissors icon in your bar (or trigger a Hyprland keybinding) to drag a region or **click any window to snap**, annotate with **arrows, boxes, highlighter, pixelate redaction, numbered steps, and text**, copy text via **OCR**, wrap in a **Beautify frame**, and **right-click to Copy, Save, or Save as…**.
 
 ![Omarchy Snippet preview](preview.png)
 
 ## Features
 
-- **Bar widget** placed in the `right` section by default (supports horizontal, vertical, and transparent bars).
-- **Right-click bar menu with live options** — switch capture modes (**Region**, **Fullscreen**, **Delay 3s**, **Delay 5s**), toggle preferences without editing JSON, and pick your default save folder graphically.
-- **Instant frozen-screen region selection** with subtle crosshair alignment guides and HiDPI-accurate native pixel cropping.
-- **Classic preview card** with top toolbar (`New`, `Crop`, `Draw`, `Copy`, `Save`, `Save as`, `Close`) and a **right-click context menu** directly on the image.
-- **Quick drawing & markup (`D`)** — draw smooth anti-aliased freehand strokes (or hold `Shift` for straight lines) with 8 high-contrast color swatches plus a custom `#RRGGBB` hex input, 4 thickness presets plus a `1–32 px` slider (`[` / `]`), live scaled brush cursor ring, **Undo** / **Redo** (even recovers **Clear**), and lossless native-resolution PNG export. Drawings stay anchored to the exact screenshot pixels if you adjust the crop.
+- **Bar widget with Recent Snips history** — placed in the `right` section by default (supports horizontal, vertical, and transparent bars). Right-click for capture modes (**Region**, **Window snap**, **Fullscreen**, **Delay 3s**, **Delay 5s**), **recent session snip thumbnails** (click to reopen in the editor, or hover-copy back to clipboard), live toggle options, and the graphical default save folder picker.
+- **Click-to-snap window capture (`W`)** — reads visible Hyprland windows on the active monitor so hovering highlights any window with its dimensions; single-click captures that window instantly, or drag anywhere for a freeform region.
+- **7-tool annotation suite (`D`)** — all exported losslessly at native capture resolution and anchored to screenshot pixels if you adjust the crop:
+  - **Pen (`P`)** — smooth anti-aliased freehand curves (`Shift` for straight lines)
+  - **Arrow (`A`)** — directional callout with proportioned arrowhead
+  - **Box (`B`)** — rounded rectangle outline (`Shift` for square)
+  - **Highlight (`H`)** — wide translucent highlighter marker
+  - **Redact (`X`)** — irreversible ImageMagick pixelation box for API keys, emails, and tokens
+  - **Step (`E`)** — auto-incrementing numbered badges (`1`, `2`, `3`…) with auto-contrast numerals
+  - **Text (`T`)** — click anywhere to type a crisp haloed label inline
+  - Plus 8 high-contrast swatches, custom `#RRGGBB` hex input, thickness presets + `1–32 px` slider (`[` / `]`), and full **Undo** / **Redo** (even after **Clear**).
+- **One-click OCR — Copy text (`O`)** — optional button powered by `tesseract` (automatically shown when `tesseract` is installed) that extracts text from the exact cropped region before annotations and copies it to the Wayland clipboard.
+- **Beautify presentation frames (`G`)** — live toggle adding rounded corners, padding, soft drop shadow, and 5 curated gradient backdrops (*Midnight*, *Ocean*, *Mauve*, *Amber*, *Forest*).
 - **Adjust crop (`R`)** on the same frozen screenshot with 8 resize handles, drag-to-move, and arrow-key pixel nudging (`Shift+Arrow` for 10 px), plus right-click Copy/Save straight from the selection box.
-- **Native graphical folder browser** — click **Browse** in **Save as…**, click the folder path in the bottom-right status bar, or click **Save folder** in the bar menu to navigate folders with quick-place chips (`Screenshots`, `Pictures`, `Downloads`, `Documents`, `Home`), clickable breadcrumbs, hidden-folder toggle, and inline **New folder** creation.
-- **Safe Save As** — validates PNG filenames and paths, warns before overwriting an existing file with an explicit **Replace** button, and lets you mark any chosen folder as the new default with one toggle.
-- **Theme, motion, RTL & i18n ready** — runs inside `omarchy-shell` (no second Quickshell process), respects `omarchy toggle animations`, follows live theme colors, corners, and fonts, and loads translations from `i18n/`.
-- **Clean & private** — zero network requests, no install scripts, all temporary captures live in a `0700` temp directory deleted automatically on close.
+- **Native graphical folder browser & Safe Save As** — quick-place chips (`Screenshots`, `Pictures`, `Downloads`, `Documents`, `Home`), breadcrumbs, hidden-folder toggle, inline **New folder**, overwrite warning with explicit **Replace**, and one-toggle default folder update.
+- **Localized, theme-aware & private** — ships in **7 languages** (`en`, `da`, `de`, `es`, `fr`, `ja`, `pt-BR`), follows live Omarchy themes, motion (`omarchy toggle animations`), and RTL mirroring. Zero network requests, runs strictly as your user with no elevated privileges, and temporary files / session history live in owner-only `0700` runtime directories.
 
 ## Dependencies
 
-All dependencies are included in a standard Omarchy installation (`omarchy-base.packages`):
+All required dependencies ship with a standard Omarchy installation:
 
 - `grim` — screen capture
-- `imagemagick` (`magick`) — lossless native-resolution PNG cropping and drawing export
-- `wl-clipboard` (`wl-copy`) — copying PNG images to the Wayland clipboard
-- `xdg-user-dir` *(optional)* — resolves your XDG `Pictures`, `Downloads`, `Documents`, and `Desktop` quick-place folders
+- `imagemagick` (`magick`) — lossless native-resolution PNG cropping, annotations, pixelation, and beautify frames
+- `wl-clipboard` (`wl-copy`) — copying images and OCR text to the Wayland clipboard
+- `hyprctl` *(optional)* — click-to-snap window geometry on Hyprland
+- `tesseract` *(optional)* — enables the **Copy text (OCR)** button when installed
+- `xdg-user-dir` *(optional)* — resolves XDG quick-place folders
 
 ## Installation
-
-Install directly from the Omarchy Plugin Marketplace or with the Omarchy CLI:
 
 ```bash
 omarchy plugin add https://github.com/yanntalhouarne/omarchy-snippet.git --enable --section right
@@ -43,74 +49,60 @@ omarchy-shell shell rescanPlugins
 omarchy plugin enable io.github.yanntalhouarne.omarchy-snippet --section right
 ```
 
-## Usage
+## Usage & Shortcuts
 
 ### Bar icon
 
 | Action | Behavior |
 | --- | --- |
-| **Left-click** | Start a region snip on that monitor (or dismiss if already open) |
-| **Right-click** | Open capture modes (Region, Fullscreen, Delay 3s, Delay 5s), live toggle options, and the default save folder picker |
+| **Left-click** | Start a region / click-to-snap window snip (or dismiss if open) |
+| **Right-click** | Open capture modes, recent session snips, live toggles, and save folder picker |
 | **Middle-click** | Start an immediate fullscreen snip |
 
-### Preview & selection shortcuts
+### Selection & preview shortcuts
 
 | Key | Action |
 | --- | --- |
-| **Right-click image** | Open context menu (Copy, Save, Save as…, Adjust crop, New, Fullscreen, Close) |
+| **Right-click image** | Context menu (Copy, Copy text OCR, Save, Save as…, Annotate, Beautify, Adjust crop, New, Fullscreen, Close) |
 | `Ctrl+C` | Copy snippet PNG to clipboard |
-| `Ctrl+S` | Quick save to your default save folder |
-| `Ctrl+Shift+S` | Open inline Save as… drawer with folder browser |
-| `D` | Toggle **Draw** mode (left-drag to draw, hold `Shift` for straight lines) |
-| `[` / `]` | Decrease / increase brush thickness while drawing |
-| `Ctrl+Z` | Undo last stroke (or restore after Clear) |
-| `Ctrl+Shift+Z` / `Ctrl+Y` | Redo stroke |
-| `R` | Adjust crop handles on the current frozen screenshot |
-| `Arrow` / `Shift+Arrow` | Nudge selection by 1 px / 10 px while adjusting crop |
-| `N` | Take a new region snip |
-| `F` | Take a fullscreen snip |
-| `Enter` | Confirm crop (while adjusting) / confirm Save as / save default folder |
-| `Esc` | Close menu / Save as bar / cancel & dismiss |
+| `O` | Extract and copy text via OCR (when `tesseract` is installed) |
+| `Ctrl+S` / `Ctrl+Shift+S` | Quick save / Save as… with folder browser |
+| `D` | Toggle **Annotate** toolbar |
+| `P` / `A` / `B` / `H` / `X` / `E` / `T` | Switch tool while annotating (Pen, Arrow, Box, Highlight, Redact, Step, Text) |
+| `[` / `]` | Decrease / increase tool thickness |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo annotation |
+| `G` | Toggle **Polish** (Beautify rounded shadow backdrop frame) |
+| `W` | Toggle click-to-snap Hyprland windows while selecting |
+| `R` | Adjust crop handles on the frozen capture (`Arrow` / `Shift+Arrow` nudge) |
+| `N` / `F` | New region snip / Fullscreen snip |
+| `Enter` / `Esc` | Confirm crop or text input / dismiss menu or overlay |
 
 ### Optional Hyprland keybindings
 
-Hotkey summons automatically inherit the options and default save folder saved from the bar menu:
-
 ```conf
-# Instant region snip
+# Instant region / click-to-snap window snip
 bindd = SUPER SHIFT, S, Snippet region, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet
 
 # Fullscreen snip into preview
 bindd = SUPER SHIFT ALT, S, Snippet fullscreen, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"fullscreen"}'
 
-# 3-second delayed region snip
+# 3-second delayed snip
 bindd = SUPER CTRL, S, Snippet delayed, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"region","delay":3}'
 ```
 
 ## Configuration
 
-Every option can be toggled right from the bar icon's right-click menu (and the default save folder can be picked graphically from either the bar menu or the preview card). Settings are stored directly on the widget's inline entry in `~/.config/omarchy/shell.json`:
+Toggle options live from the bar right-click menu or in `~/.config/omarchy/shell.json`:
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `saveDir` | `string` | `""` | Custom directory for saved PNGs (`~/` supported). Empty uses `$OMARCHY_SCREENSHOT_DIR`, then `$(xdg-user-dir PICTURES)/Screenshots`, then `~/Pictures/Screenshots`. |
-| `closeAfterCopy` | `boolean` | `false` | Automatically close the preview after copying. |
-| `closeAfterSave` | `boolean` | `false` | Automatically close the preview after saving. |
+| `saveDir` | `string` | `""` | Custom PNG save directory (`~/` supported). Empty resolves `$OMARCHY_SCREENSHOT_DIR` → `~/Pictures/Screenshots`. |
+| `windowSnap` | `boolean` | `true` | Highlight Hyprland windows during selection for single-click capture. |
+| `beautifyDefault` | `boolean` | `false` | Apply rounded card frame + shadow + gradient backdrop by default. |
+| `closeAfterCopy` | `boolean` | `false` | Automatically close preview after copying image or OCR text. |
+| `closeAfterSave` | `boolean` | `false` | Automatically close preview after saving to disk. |
 | `includeCursor` | `boolean` | `false` | Include the mouse cursor in captures (`grim -c`). |
-| `notifyOnAction` | `boolean` | `true` | Show a transient notification on copy or save. |
-
-Example inline entry inside `bar.layout.right` in `~/.config/omarchy/shell.json`:
-
-```json
-{
-  "id": "io.github.yanntalhouarne.omarchy-snippet",
-  "saveDir": "~/Pictures/Screenshots",
-  "closeAfterCopy": false,
-  "closeAfterSave": false,
-  "includeCursor": false,
-  "notifyOnAction": true
-}
-```
+| `notifyOnAction` | `boolean` | `true` | Show transient notification after copy, OCR, or save. |
 
 ## Development & Verification
 
@@ -124,13 +116,8 @@ omarchy agent look plugin . --set snipActive=true
 ## Updating & Removal
 
 ```bash
-# Update a git-managed install
 omarchy plugin update io.github.yanntalhouarne.omarchy-snippet
-
-# Disable without deleting
 omarchy plugin disable io.github.yanntalhouarne.omarchy-snippet
-
-# Uninstall completely
 omarchy plugin remove io.github.yanntalhouarne.omarchy-snippet
 ```
 

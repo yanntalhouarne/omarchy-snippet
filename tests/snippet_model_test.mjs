@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import vm from "node:vm"
 import { fileURLToPath } from "node:url"
@@ -336,8 +338,10 @@ test("UI safety audit: QML files never use raw Text {} without Text.PlainText an
   assert.equal((notifyBlock.match(/Model\.neutralizeMarkup\(/g) || []).length >= 5, true)
 })
 
-test("i18n audit: every strings.t / strings.tn key exists in i18n/en.json", () => {
-  const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, "i18n/en.json"), "utf8"))
+test("i18n audit: every strings.t / strings.tn key exists in en.json and all locale catalogs match keys", () => {
+  const i18nDir = path.join(repoRoot, "i18n")
+  const catalog = JSON.parse(fs.readFileSync(path.join(i18nDir, "en.json"), "utf8"))
+  const enKeys = Object.keys(catalog).sort()
   const qmlFiles = ["BarWidget.qml", "SnippetOverlay.qml", "FolderPicker.qml", "AnnotationBar.qml"]
   for (const file of qmlFiles) {
     const content = fs.readFileSync(path.join(repoRoot, file), "utf8")
@@ -345,6 +349,164 @@ test("i18n audit: every strings.t / strings.tn key exists in i18n/en.json", () =
       const key = match[1]
       assert.equal(Object.prototype.hasOwnProperty.call(catalog, key), true, `Missing i18n key '${key}' in ${file}`)
     }
+  }
+  const localeFiles = fs.readdirSync(i18nDir).filter((f) => f.endsWith(".json"))
+  assert.ok(localeFiles.length >= 7, "should ship at least 7 locale catalogs")
+  for (const lf of localeFiles) {
+    const loc = JSON.parse(fs.readFileSync(path.join(i18nDir, lf), "utf8"))
+    assert.deepEqual(Object.keys(loc).sort(), enKeys, `${lf} must match en.json key set`)
+  }
+})
+
+test("v1.2 annotation tools emit safe MVG, blur regions, and escaped text/step annotations", () => {
+  const strokes = [
+    { tool: "arrow", color: "#ef4444", width: 5, points: [{ x: 110, y: 60 }, { x: 260, y: 140 }] },
+    { tool: "rect", color: "#22c55e", width: 4, points: [{ x: 120, y: 70 }, { x: 240, y: 150 }] },
+    { tool: "highlighter", color: "#facc15", width: 6, points: [{ x: 115, y: 90 }, { x: 220, y: 90 }] },
+    { tool: "blur", color: "#111827", width: 8, points: [{ x: 90, y: 40 }, { x: 180, y: 90 }] },
+    { tool: "step", color: "#3b82f6", width: 5, stepNumber: 1, points: [{ x: 150, y: 100 }] },
+    { tool: "text", color: "#f8fafc", width: 5, text: "@secret %[fx:1+1] $(id)", points: [{ x: 160, y: 120 }] }
+  ]
+  assert.equal(M.nextStepNumber(strokes), 2)
+  assert.equal(M.nextStepNumber([]), 1)
+
+  const mvg = M.buildMagickMvg(strokes, 100, 50, 300, 200)
+  assert.equal(mvg.includes("polygon "), true, "arrow emits filled polygon head")
+  assert.equal(mvg.includes("roundrectangle "), true, "rect emits roundrectangle")
+  assert.equal(mvg.includes("stroke-opacity 0.36"), true, "highlighter emits translucent stroke")
+  assert.equal(mvg.includes("@secret"), false, "text is never interpolated into MVG")
+  assert.equal(mvg.includes("fx:1+1"), false, "text escapes never appear in MVG")
+
+  const blurs = plain(M.collectBlurRegions(strokes, 100, 50, 300, 200))
+  assert.equal(blurs.length, 1)
+  assert.equal(blurs[0].x, 0, "blur region clamped to crop origin")
+  assert.equal(blurs[0].y, 0)
+  assert.equal(blurs[0].width, 80)
+  assert.equal(blurs[0].height, 40)
+
+  const texts = plain(M.collectTextAnnotations(strokes, 100, 50, 300, 200))
+  assert.equal(texts.length, 2)
+  assert.equal(texts[0].kind, "step")
+  assert.equal(texts[0].escapedText, "1")
+  assert.equal(texts[1].kind, "text")
+  assert.equal(texts[1].escapedText.startsWith("\\@secret"), true, "leading @ escaped for ImageMagick")
+  assert.equal(texts[1].escapedText.includes("%%[fx:1+1]"), true, "% doubled so ImageMagick renders literally")
+})
+
+test("parseHyprlandWindows and hitTestWindow map active workspace windows with floating priority", () => {
+  const monitors = JSON.stringify([
+    { id: 0, name: "eDP-1", x: 0, y: 0, width: 1920, height: 1200, scale: 1.5, activeWorkspace: { id: 2, name: "2" } }
+  ])
+  const clients = JSON.stringify([
+    { at: [10, 30], size: [600, 700], monitor: 0, workspace: { id: 2, name: "2" }, mapped: true, hidden: false, floating: false, class: "foot", title: "Terminal" },
+    { at: [100, 100], size: [260, 200], monitor: 0, workspace: { id: 2, name: "2" }, mapped: true, hidden: false, floating: true, class: "dialog", title: "Popup" },
+    { at: [0, 0], size: [1280, 800], monitor: 0, workspace: { id: 3, name: "3" }, mapped: true, hidden: false, floating: false, class: "other", title: "OtherWS" }
+  ])
+  const wins = plain(M.parseHyprlandWindows(clients, monitors, "eDP-1"))
+  assert.equal(wins.length, 2)
+  assert.equal(wins[0].title, "Popup", "floating window takes priority")
+  assert.equal(plain(M.hitTestWindow(wins, 150, 150)).title, "Popup")
+  assert.equal(plain(M.hitTestWindow(wins, 20, 40)).title, "Terminal")
+  assert.equal(M.hitTestWindow(wins, 1200, 750), null)
+})
+
+test("cleanOcrText and session history manifest enforce strict containment and eviction", () => {
+  assert.equal(M.cleanOcrText("  hello world \f\n\n\nline 2 \x00 "), "hello world\n\nline 2")
+  const dir = "/run/user/1000/omarchy-snippet/history"
+  assert.equal(M.sanitizeHistoryPath(`${dir}/snip-1.png`, dir), `${dir}/snip-1.png`)
+  assert.equal(M.sanitizeHistoryPath(`${dir}/../escape.png`, dir), "")
+  assert.equal(M.sanitizeHistoryPath("/etc/passwd", dir), "")
+  assert.equal(M.sanitizeHistoryPath(`${dir}/bad.sh`, dir), "")
+
+  let list = []
+  let evictedTotal = 0
+  for (let i = 1; i <= 10; i++) {
+    const res = plain(M.appendHistoryEntry(list, {
+      id: `id-${i}`,
+      path: `${dir}/snip-${i}.png`,
+      width: 400,
+      height: 300,
+      timestamp: "12:00",
+      action: "copy"
+    }, dir))
+    list = res.entries
+    evictedTotal += res.evicted.length
+  }
+  assert.equal(list.length, M.MAX_HISTORY_ITEMS)
+  assert.equal(list[0].id, "id-10")
+  assert.equal(evictedTotal, 2)
+})
+
+test("buildMagickExportArgs executes cleanly end-to-end with ImageMagick when installed", () => {
+  let hasMagick = true
+  try { execFileSync("magick", ["-version"], { stdio: "ignore" }) } catch { hasMagick = false }
+  if (!hasMagick) return
+
+  let fontPath = ""
+  try { fontPath = execFileSync("fc-match", ["-f", "%{file}", "sans:bold"], { encoding: "utf8" }).trim() } catch {}
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "snip-test-"))
+  try {
+    const inPng = path.join(tmp, "in.png")
+    const mvgFile = path.join(tmp, "draw.mvg")
+    const outPlainPng = path.join(tmp, "out-plain.png")
+    const outPng = path.join(tmp, "out.png")
+    execFileSync("magick", [
+      "-size", "400x260", "gradient:#0f172a-#1e293b",
+      "-fill", "#facc15", "-draw", "rectangle 40,40 140,60",
+      "-fill", "#38bdf8", "-draw", "rectangle 300,200 380,240",
+      `png:${inPng}`
+    ])
+
+    const strokes = [
+      { tool: "blur", color: "#111827", width: 8, points: [{ x: 30, y: 30 }, { x: 150, y: 70 }] },
+      { tool: "blur", color: "#111827", width: 6, points: [{ x: 200, y: 20 }, { x: 280, y: 55 }] },
+      { tool: "rect", color: "#3b82f6", width: 4, points: [{ x: 25, y: 25 }, { x: 155, y: 75 }] },
+      { tool: "arrow", color: "#ef4444", width: 5, points: [{ x: 260, y: 180 }, { x: 165, y: 80 }] },
+      { tool: "highlighter", color: "#facc15", width: 6, points: [{ x: 40, y: 160 }, { x: 220, y: 160 }] },
+      { tool: "step", color: "#22c55e", width: 6, stepNumber: 1, points: [{ x: 280, y: 190 }] },
+      { tool: "text", color: "#f8fafc", width: 5, text: "@literal 100% ok", points: [{ x: 40, y: 200 }] }
+    ]
+    const mvg = M.buildMagickMvg(strokes, 0, 0, 400, 260)
+    fs.writeFileSync(mvgFile, mvg)
+    const blurRegions = plain(M.collectBlurRegions(strokes, 0, 0, 400, 260))
+    const textAnnotations = plain(M.collectTextAnnotations(strokes, 0, 0, 400, 260))
+    assert.equal(blurRegions.length, 2, "two blur regions collected")
+
+    const plainArgs = plain(M.buildMagickExportArgs(inPng, outPlainPng, {
+      fullCrop: true,
+      cropW: 400,
+      cropH: 260,
+      blurRegions,
+      mvgPath: mvgFile,
+      textAnnotations,
+      fontPath,
+      beautify: false
+    }))
+    execFileSync(plainArgs[0], plainArgs.slice(1))
+    const plainDims = execFileSync("magick", ["identify", "-format", "%wx%h", outPlainPng], { encoding: "utf8" }).trim()
+    assert.equal(plainDims, "400x260", "plain export preserves full canvas dimensions after pixelation")
+    const markerHex = execFileSync("magick", [outPlainPng, "-format", "%[hex:u.p{340,220}]", "info:"], { encoding: "utf8" }).trim().toLowerCase()
+    assert.ok(markerHex.startsWith("38bdf8"), `unredacted corner marker preserved (got ${markerHex})`)
+
+    const args = plain(M.buildMagickExportArgs(inPng, outPng, {
+      fullCrop: true,
+      cropW: 400,
+      cropH: 260,
+      blurRegions,
+      mvgPath: mvgFile,
+      textAnnotations,
+      fontPath,
+      beautify: true,
+      beautifyPreset: "ocean"
+    }))
+    execFileSync(args[0], args.slice(1))
+    const st = fs.statSync(outPng)
+    assert.ok(st.size > 1000, "beautified annotated output PNG written")
+    const beautyDims = execFileSync("magick", ["identify", "-format", "%wx%h", outPng], { encoding: "utf8" }).trim()
+    assert.equal(beautyDims, "464x324", "beautified export has expected padded canvas dimensions")
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 

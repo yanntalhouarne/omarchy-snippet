@@ -24,6 +24,20 @@ var DRAW_SWATCHES = [
   "#111827"
 ]
 var DRAW_SIZE_PRESETS = [2, 4, 8, 16]
+var DRAW_TOOLS = ["pen", "arrow", "rect", "highlighter", "blur", "step", "text"]
+var DEFAULT_DRAW_TOOL = "pen"
+var MAX_TEXT_LENGTH = 160
+var MAX_OCR_LENGTH = 65536
+var MAX_HISTORY_ITEMS = 8
+var HIGHLIGHTER_OPACITY = 0.36
+var BEAUTIFY_PRESETS = [
+  { id: "midnight", label: "Midnight", from: "#1e1e2e", to: "#313244", swatch: "#313244" },
+  { id: "ocean",    label: "Ocean",    from: "#0f2027", to: "#2c5364", swatch: "#2c5364" },
+  { id: "mauve",    label: "Mauve",    from: "#2b193d", to: "#5b3b8c", swatch: "#6d4c9f" },
+  { id: "amber",    label: "Amber",    from: "#3a2314", to: "#8c4a27", swatch: "#b86b35" },
+  { id: "forest",   label: "Forest",   from: "#14281d", to: "#2e5e4e", swatch: "#3c7a65" }
+]
+var DEFAULT_BEAUTIFY_PRESET = "midnight"
 
 // Neutralize markup-shaped input before passing dynamic text to any shared
 // Omarchy tooltip or notification sink whose internal Text format we cannot
@@ -86,19 +100,23 @@ function parsePayload(rawJson) {
 
   var mode = "region"
   if (parsed.mode === "fullscreen") mode = "fullscreen"
+  else if (parsed.mode === "window") mode = "window"
   else if (parsed.mode === "chooseFolder") mode = "chooseFolder"
+  else if (parsed.mode === "reopen") mode = "reopen"
   var delayNum = Number(parsed.delay)
   var delay = isFinite(delayNum) && delayNum > 0
     ? Math.min(MAX_DELAY_SECONDS, Math.round(delayNum))
     : 0
   var screenName = sanitizeOutputName(parsed.screenName)
   var saveDir = typeof parsed.saveDir === "string" ? parsed.saveDir : ""
+  var reopenPath = typeof parsed.reopenPath === "string" ? parsed.reopenPath : ""
 
   return {
     mode: mode,
     delay: delay,
     screenName: screenName,
     saveDir: sanitizeDirectoryPath(saveDir, ""),
+    reopenPath: reopenPath,
     hasSaveDir: typeof parsed.saveDir === "string",
     closeAfterCopy: parsed.closeAfterCopy === true,
     hasCloseAfterCopy: typeof parsed.closeAfterCopy === "boolean",
@@ -106,6 +124,10 @@ function parsePayload(rawJson) {
     hasCloseAfterSave: typeof parsed.closeAfterSave === "boolean",
     includeCursor: parsed.includeCursor === true,
     hasIncludeCursor: typeof parsed.includeCursor === "boolean",
+    windowSnap: parsed.windowSnap !== false,
+    hasWindowSnap: typeof parsed.windowSnap === "boolean",
+    beautifyDefault: parsed.beautifyDefault === true,
+    hasBeautifyDefault: typeof parsed.beautifyDefault === "boolean",
     notifyOnAction: parsed.notifyOnAction !== false,
     hasNotifyOnAction: typeof parsed.notifyOnAction === "boolean"
   }
@@ -608,6 +630,94 @@ function countStrokePoints(strokes) {
   return total
 }
 
+function sanitizeDrawTool(value) {
+  var raw = String(value === undefined || value === null ? "" : value).trim().toLowerCase()
+  for (var i = 0; i < DRAW_TOOLS.length; i++) {
+    if (DRAW_TOOLS[i] === raw) return raw
+  }
+  return DEFAULT_DRAW_TOOL
+}
+
+function sanitizeBeautifyPreset(value) {
+  var raw = String(value === undefined || value === null ? "" : value).trim().toLowerCase()
+  for (var i = 0; i < BEAUTIFY_PRESETS.length; i++) {
+    if (BEAUTIFY_PRESETS[i].id === raw) return raw
+  }
+  return DEFAULT_BEAUTIFY_PRESET
+}
+
+function findBeautifyPreset(presetId) {
+  var id = sanitizeBeautifyPreset(presetId)
+  for (var i = 0; i < BEAUTIFY_PRESETS.length; i++) {
+    if (BEAUTIFY_PRESETS[i].id === id) return BEAUTIFY_PRESETS[i]
+  }
+  return BEAUTIFY_PRESETS[0]
+}
+
+function sanitizeAnnotationText(value) {
+  if (value === undefined || value === null) return ""
+  var s = String(value).replace(/[\x00-\x1f\x7f]/g, " ").trim()
+  if (s.length > MAX_TEXT_LENGTH) s = s.slice(0, MAX_TEXT_LENGTH)
+  return s
+}
+
+// Escape literal annotation text passed as an argv value to ImageMagick `-annotate`
+// so `%` format escapes and leading `@file` references are always rendered literally.
+function escapeMagickAnnotateText(value) {
+  var clean = sanitizeAnnotationText(value)
+  if (!clean) return ""
+  clean = clean.replace(/\\/g, "\\\\").replace(/%/g, "%%")
+  if (clean.charAt(0) === "@") clean = "\\" + clean
+  return clean
+}
+
+function pickBadgeTextColor(hexColor) {
+  var hex = sanitizeHexColor(hexColor, DEFAULT_BRUSH_COLOR)
+  var r = parseInt(hex.slice(1, 3), 16) / 255
+  var g = parseInt(hex.slice(3, 5), 16) / 255
+  var b = parseInt(hex.slice(5, 7), 16) / 255
+  var lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  return lum > 0.56 ? "#111827" : "#ffffff"
+}
+
+function computeArrowHead(x0, y0, x1, y1, strokeWidth) {
+  var dx = x1 - x0
+  var dy = y1 - y0
+  var len = Math.sqrt(dx * dx + dy * dy)
+  if (len < 1) return null
+  var ux = dx / len
+  var uy = dy / len
+  var headLen = clamp(Math.max(12, strokeWidth * 3.8), 10, Math.max(10, len * 0.55))
+  var headHalfW = headLen * 0.56
+  var baseX = x1 - ux * headLen
+  var baseY = y1 - uy * headLen
+  var px = -uy * headHalfW
+  var py = ux * headHalfW
+  return {
+    tipX: x1,
+    tipY: y1,
+    leftX: baseX + px,
+    leftY: baseY + py,
+    rightX: baseX - px,
+    rightY: baseY - py,
+    shaftEndX: x1 - ux * (headLen * 0.72),
+    shaftEndY: y1 - uy * (headLen * 0.72)
+  }
+}
+
+function nextStepNumber(strokes) {
+  if (!Array.isArray(strokes)) return 1
+  var maxN = 0
+  for (var i = 0; i < strokes.length; i++) {
+    var st = strokes[i]
+    if (st && st.tool === "step") {
+      var n = Math.floor(Number(st.stepNumber) || 0)
+      if (n > maxN) maxN = n
+    }
+  }
+  return Math.min(99, maxN + 1)
+}
+
 function cloneStrokes(strokes) {
   if (!Array.isArray(strokes)) return []
   var out = []
@@ -618,19 +728,110 @@ function cloneStrokes(strokes) {
     for (var j = 0; j < st.points.length; j++) {
       pts.push({ x: Number(st.points[j].x) || 0, y: Number(st.points[j].y) || 0 })
     }
-    out.push({
+    var item = {
+      tool: sanitizeDrawTool(st.tool || "pen"),
       color: sanitizeHexColor(st.color, DEFAULT_BRUSH_COLOR),
       width: clamp(Number(st.width) || DEFAULT_BRUSH_SIZE, 0.5, 256),
       straight: st.straight === true,
       points: pts
-    })
+    }
+    if (item.tool === "step") {
+      item.stepNumber = Math.max(1, Math.min(99, Math.floor(Number(st.stepNumber) || 1)))
+    }
+    if (item.tool === "text") {
+      item.text = sanitizeAnnotationText(st.text)
+    }
+    out.push(item)
+  }
+  return out
+}
+
+// Extract strictly-clamped redaction rectangles for ImageMagick destructive pixelation.
+function collectBlurRegions(strokes, cropX, cropY, cropW, cropH) {
+  var regions = []
+  if (!Array.isArray(strokes) || strokes.length === 0) return regions
+  var ox = Number(cropX) || 0
+  var oy = Number(cropY) || 0
+  var cw = Math.max(1, Math.round(Number(cropW) || 0))
+  var ch = Math.max(1, Math.round(Number(cropH) || 0))
+  var limit = Math.min(strokes.length, MAX_STROKES)
+  for (var i = 0; i < limit; i++) {
+    var st = strokes[i]
+    if (!st || st.tool !== "blur" || !Array.isArray(st.points) || st.points.length < 2) continue
+    var p0 = st.points[0]
+    var p1 = st.points[st.points.length - 1]
+    var x1 = Math.max(0, Math.floor(Math.min(p0.x, p1.x) - ox))
+    var y1 = Math.max(0, Math.floor(Math.min(p0.y, p1.y) - oy))
+    var x2 = Math.min(cw, Math.ceil(Math.max(p0.x, p1.x) - ox))
+    var y2 = Math.min(ch, Math.ceil(Math.max(p0.y, p1.y) - oy))
+    var rw = x2 - x1
+    var rh = y2 - y1
+    if (rw < 4 || rh < 4) continue
+    var blockPx = Math.max(8, Math.min(36, Math.round((Number(st.width) || 8) * 1.8)))
+    var downW = Math.max(1, Math.round(rw / blockPx))
+    var downH = Math.max(1, Math.round(rh / blockPx))
+    regions.push({ x: x1, y: y1, width: rw, height: rh, downW: downW, downH: downH })
+  }
+  return regions
+}
+
+// Collect step badge numerals and text callouts rendered safely via `-annotate` argv.
+function collectTextAnnotations(strokes, cropX, cropY, cropW, cropH) {
+  var out = []
+  if (!Array.isArray(strokes) || strokes.length === 0) return out
+  var ox = Number(cropX) || 0
+  var oy = Number(cropY) || 0
+  var cw = Math.max(1, Number(cropW) || 1)
+  var ch = Math.max(1, Number(cropH) || 1)
+  var limit = Math.min(strokes.length, MAX_STROKES)
+  for (var i = 0; i < limit; i++) {
+    var st = strokes[i]
+    if (!st || !Array.isArray(st.points) || st.points.length === 0) continue
+    var tool = sanitizeDrawTool(st.tool || "pen")
+    var px = (Number(st.points[0].x) || 0) - ox
+    var py = (Number(st.points[0].y) || 0) - oy
+    var w = clamp(Number(st.width) || DEFAULT_BRUSH_SIZE, 1, 256)
+    if (tool === "step") {
+      var r = clamp(Math.max(14, w * 2.6), 12, 56)
+      if (px < -r || py < -r || px > cw + r || py > ch + r) continue
+      var num = String(Math.max(1, Math.min(99, Math.floor(Number(st.stepNumber) || 1))))
+      var badgeColor = sanitizeHexColor(st.color, DEFAULT_BRUSH_COLOR)
+      out.push({
+        kind: "step",
+        x: Math.round(px),
+        y: Math.round(py),
+        radius: r,
+        text: num,
+        escapedText: num,
+        color: pickBadgeTextColor(badgeColor),
+        haloColor: "",
+        fontSize: Math.max(12, Math.round(r * 1.12))
+      })
+    } else if (tool === "text") {
+      var escaped = escapeMagickAnnotateText(st.text)
+      if (!escaped) continue
+      if (px < -200 || py < -120 || px > cw + 200 || py > ch + 120) continue
+      var color = sanitizeHexColor(st.color, DEFAULT_BRUSH_COLOR)
+      var fontSize = Math.round(clamp(Math.max(16, w * 3.4), 14, 96))
+      var halo = pickBadgeTextColor(color) === "#111827" ? "#0b0d12" : "#f8fafc"
+      out.push({
+        kind: "text",
+        x: Math.round(px),
+        y: Math.round(py),
+        text: sanitizeAnnotationText(st.text),
+        escapedText: escaped,
+        color: color,
+        haloColor: halo,
+        fontSize: fontSize
+      })
+    }
   }
   return out
 }
 
 // Build strict, numeric-only ImageMagick MVG drawing commands relative to the
-// cropped output image (cropX, cropY). Uses the exact same midpoint quadratic
-// Bezier smoothing as the live QML Canvas so preview and export match.
+// cropped output image (cropX, cropY). Uses the exact same geometry and
+// midpoint quadratic Bezier smoothing as AnnotationPainter.js.
 function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
   if (!Array.isArray(strokes) || strokes.length === 0) return ""
   var ox = Number(cropX) || 0
@@ -650,13 +851,15 @@ function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
   for (var i = 0; i < limit; i++) {
     var st = strokes[i]
     if (!st || !Array.isArray(st.points) || st.points.length === 0) continue
+    var tool = sanitizeDrawTool(st.tool || "pen")
+    if (tool === "blur" || tool === "text") continue
     var color = sanitizeHexColor(st.color, "")
     if (!/^#[0-9a-f]{6}$/.test(color)) continue
     var w = clamp(Number(st.width) || DEFAULT_BRUSH_SIZE, 1, 256)
     var pts = st.points
 
     // Quick bounding-box reject against the visible crop (+ stroke pad)
-    var pad = w + 2
+    var pad = (tool === "highlighter" ? w * 3.2 : (tool === "step" ? Math.max(16, w * 2.8) : w * 4)) + 4
     var minX = Infinity
     var minY = Infinity
     var maxX = -Infinity
@@ -674,12 +877,76 @@ function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
     var p0x = (Number(pts[0].x) || 0) - ox
     var p0y = (Number(pts[0].y) || 0) - oy
 
+    if (tool === "step") {
+      var sr = clamp(Math.max(14, w * 2.6), 12, 56)
+      var ring = pickBadgeTextColor(color) === "#111827" ? "#111827" : "#ffffff"
+      lines.push("fill-opacity 1")
+      lines.push("stroke-opacity 0.92")
+      lines.push("fill " + color)
+      lines.push("stroke " + ring)
+      lines.push("stroke-width " + formatCoord(Math.max(2, sr * 0.12)))
+      lines.push("circle " + formatCoord(p0x) + "," + formatCoord(p0y) + " "
+        + formatCoord(p0x + sr) + "," + formatCoord(p0y))
+      lines.push("stroke-opacity 1")
+      rendered += 1
+      continue
+    }
+
+    if (tool === "rect") {
+      if (pts.length < 2) continue
+      var rp = pts[pts.length - 1]
+      var rx1 = Math.min(p0x, (Number(rp.x) || 0) - ox)
+      var ry1 = Math.min(p0y, (Number(rp.y) || 0) - oy)
+      var rx2 = Math.max(p0x, (Number(rp.x) || 0) - ox)
+      var ry2 = Math.max(p0y, (Number(rp.y) || 0) - oy)
+      if (rx2 - rx1 < 1 && ry2 - ry1 < 1) continue
+      var cr = Math.min(8, Math.min(rx2 - rx1, ry2 - ry1) * 0.15)
+      lines.push("stroke-opacity 1")
+      lines.push("fill none")
+      lines.push("stroke " + color)
+      lines.push("stroke-width " + formatCoord(w))
+      lines.push("roundrectangle " + formatCoord(rx1) + "," + formatCoord(ry1) + " "
+        + formatCoord(rx2) + "," + formatCoord(ry2) + " "
+        + formatCoord(cr) + "," + formatCoord(cr))
+      rendered += 1
+      continue
+    }
+
+    if (tool === "arrow") {
+      if (pts.length < 2) continue
+      var ap = pts[pts.length - 1]
+      var ax1 = (Number(ap.x) || 0) - ox
+      var ay1 = (Number(ap.y) || 0) - oy
+      var head = computeArrowHead(p0x, p0y, ax1, ay1, w)
+      if (!head) continue
+      lines.push("stroke-opacity 1")
+      lines.push("fill-opacity 1")
+      lines.push("fill none")
+      lines.push("stroke " + color)
+      lines.push("stroke-width " + formatCoord(w))
+      lines.push("line " + formatCoord(p0x) + "," + formatCoord(p0y) + " "
+        + formatCoord(head.shaftEndX) + "," + formatCoord(head.shaftEndY))
+      lines.push("stroke none")
+      lines.push("fill " + color)
+      lines.push("polygon " + formatCoord(head.tipX) + "," + formatCoord(head.tipY) + " "
+        + formatCoord(head.leftX) + "," + formatCoord(head.leftY) + " "
+        + formatCoord(head.rightX) + "," + formatCoord(head.rightY))
+      rendered += 1
+      continue
+    }
+
+    // "pen" or "highlighter"
+    var effW = tool === "highlighter" ? clamp(w * 3.2, 6, 128) : w
+    var opacityStr = tool === "highlighter" ? String(HIGHLIGHTER_OPACITY) : "1"
+
     if (pts.length === 1) {
-      var r = Math.max(0.5, w / 2)
+      var r = Math.max(0.5, effW / 2)
+      lines.push("fill-opacity " + opacityStr)
       lines.push("stroke none")
       lines.push("fill " + color)
       lines.push("circle " + formatCoord(p0x) + "," + formatCoord(p0y) + " "
         + formatCoord(p0x + r) + "," + formatCoord(p0y))
+      lines.push("fill-opacity 1")
       rendered += 1
       continue
     }
@@ -706,12 +973,275 @@ function buildMagickMvg(strokes, cropX, cropY, cropW, cropH) {
         + formatCoord((Number(end.y) || 0) - oy))
     }
 
+    if (tool === "highlighter") lines.push("stroke-opacity " + opacityStr)
     lines.push("fill none")
     lines.push("stroke " + color)
-    lines.push("stroke-width " + formatCoord(w))
+    lines.push("stroke-width " + formatCoord(effW))
     lines.push("path '" + pathParts.join(" ") + "'")
+    if (tool === "highlighter") lines.push("stroke-opacity 1")
     rendered += 1
   }
 
   return rendered > 0 ? lines.join("\n") + "\n" : ""
+}
+
+// Assemble full argv array for ImageMagick 7 export (crop + pixelate redact +
+// MVG vector markup + safe `-annotate` text/step badges + optional beautify card).
+function buildMagickExportArgs(capturePath, outPath, opts) {
+  var o = opts || {}
+  var cw = Math.max(1, Math.round(Number(o.cropW) || 1))
+  var ch = Math.max(1, Math.round(Number(o.cropH) || 1))
+  var args = ["magick", "png:" + String(capturePath || "")]
+
+  if (!o.fullCrop && o.geom) {
+    args.push("-crop", String(o.geom), "+repage")
+  }
+
+  // 1. Destructive pixelation for redaction boxes (applied BEFORE vector markup).
+  // Use clone/crop/resize/composite instead of -region ... -resize, because
+  // ImageMagick 7 shrinks the full canvas to the resized region geometry.
+  var blurs = Array.isArray(o.blurRegions) ? o.blurRegions : []
+  for (var b = 0; b < blurs.length; b++) {
+    var br = blurs[b]
+    if (!br) continue
+    args.push(
+      "(", "+clone",
+      "-crop", br.width + "x" + br.height + "+" + br.x + "+" + br.y, "+repage",
+      "-filter", "Point",
+      "-resize", br.downW + "x" + br.downH + "!",
+      "-resize", br.width + "x" + br.height + "!",
+      ")",
+      "-gravity", "NorthWest",
+      "-geometry", "+" + br.x + "+" + br.y,
+      "-compose", "Copy", "-composite",
+      "-geometry", "+0+0",
+      "-compose", "Over"
+    )
+  }
+
+  // 2. Vector markup via numeric-only MVG file
+  if (o.mvgPath) {
+    args.push("-draw", "@" + String(o.mvgPath))
+  }
+
+  // 3. Text & step badge numerals passed as literal escaped argv values
+  var texts = Array.isArray(o.textAnnotations) ? o.textAnnotations : []
+  var fontArg = (typeof o.fontPath === "string" && o.fontPath.length > 0 && o.fontPath.charAt(0) === "/")
+    ? o.fontPath
+    : "Adwaita-Sans-Bold"
+  for (var t = 0; t < texts.length; t++) {
+    var ta = texts[t]
+    if (!ta || !ta.escapedText) continue
+    args.push("-font", fontArg, "-pointsize", String(ta.fontSize))
+    if (ta.kind === "step") {
+      // Center badge numeral inside circle using Center gravity offset from image center
+      var offX = Math.round(ta.x - cw / 2)
+      var offY = Math.round(ta.y - ch / 2)
+      var signX = offX >= 0 ? ("+" + offX) : String(offX)
+      var signY = offY >= 0 ? ("+" + offY) : String(offY)
+      args.push("-gravity", "Center", "-stroke", "none", "-fill", ta.color,
+        "-annotate", signX + signY, ta.escapedText)
+    } else {
+      var tx = Math.round(ta.x)
+      var ty = Math.round(ta.y)
+      var sx = tx >= 0 ? ("+" + tx) : String(tx)
+      var sy = ty >= 0 ? ("+" + ty) : String(ty)
+      var haloW = Math.max(2, Math.round(ta.fontSize * 0.14))
+      args.push("-gravity", "NorthWest",
+        "-stroke", ta.haloColor || "#0b0d12", "-strokewidth", String(haloW),
+        "-fill", ta.haloColor || "#0b0d12",
+        "-annotate", sx + sy, ta.escapedText,
+        "-stroke", "none", "-fill", ta.color,
+        "-annotate", sx + sy, ta.escapedText)
+    }
+  }
+  if (texts.length > 0) {
+    args.push("-gravity", "NorthWest", "-stroke", "none")
+  }
+
+  // 4. Optional Beautify presentation card (rounded corners + drop shadow + gradient backdrop)
+  if (o.beautify === true) {
+    var preset = findBeautifyPreset(o.beautifyPreset)
+    var pad = Math.round(clamp(Math.min(cw, ch) * 0.08, 32, 96))
+    var radius = Math.round(clamp(Math.min(cw, ch) * 0.025, 10, 22))
+    var canvasW = cw + pad * 2
+    var canvasH = ch + pad * 2
+    var cornerDraw = "fill black polygon 0,0 0," + radius + " " + radius + ",0 "
+      + "fill white circle " + radius + "," + radius + " " + radius + ",0"
+    args.push(
+      "-alpha", "set",
+      "(", "+clone", "-alpha", "extract", "-draw", cornerDraw,
+      "(", "+clone", "-flip", ")", "-compose", "Multiply", "-composite",
+      "(", "+clone", "-flop", ")", "-compose", "Multiply", "-composite",
+      ")", "-alpha", "off", "-compose", "CopyOpacity", "-composite",
+      "(", "+clone", "-background", "black", "-shadow", "48x22+0+12", ")",
+      "+swap", "-background", "none", "-layers", "merge", "+repage",
+      "(", "-size", canvasW + "x" + canvasH, "gradient:" + preset.from + "-" + preset.to, ")",
+      "+swap", "-gravity", "center", "-compose", "over", "-composite"
+    )
+  }
+
+  args.push("-depth", "8", "png:" + String(outPath || ""))
+  return args
+}
+
+// ------------------------------------------------------------------ Hyprland window snap
+
+function parseHyprlandWindows(clientsJson, monitorsJson, outputName) {
+  var clients = null
+  var monitors = null
+  try {
+    clients = typeof clientsJson === "string" ? JSON.parse(clientsJson) : clientsJson
+    monitors = typeof monitorsJson === "string" ? JSON.parse(monitorsJson) : monitorsJson
+  } catch (e) {
+    return []
+  }
+  if (!Array.isArray(clients) || !Array.isArray(monitors)) return []
+
+  var mon = null
+  for (var i = 0; i < monitors.length; i++) {
+    if (monitors[i] && monitors[i].name === outputName) {
+      mon = monitors[i]
+      break
+    }
+  }
+  if (!mon && monitors.length > 0) mon = monitors[0]
+  if (!mon) return []
+
+  var scale = (Number(mon.scale) > 0) ? Number(mon.scale) : 1
+  var monX = Number(mon.x) || 0
+  var monY = Number(mon.y) || 0
+  var monW = Math.round((Number(mon.width) || 0) / scale)
+  var monH = Math.round((Number(mon.height) || 0) / scale)
+  if (monW <= 0 || monH <= 0) return []
+
+  var activeWsName = mon.activeWorkspace ? String(mon.activeWorkspace.name || "") : ""
+  var activeWsId = (mon.activeWorkspace && mon.activeWorkspace.id !== undefined) ? mon.activeWorkspace.id : null
+  var specialWsName = (mon.specialWorkspace && mon.specialWorkspace.name) ? String(mon.specialWorkspace.name) : ""
+
+  var out = []
+  for (var j = 0; j < clients.length; j++) {
+    var c = clients[j]
+    if (!c || c.mapped === false || c.hidden === true) continue
+    if (!Array.isArray(c.at) || !Array.isArray(c.size)) continue
+    var ws = c.workspace || {}
+    var wsName = String(ws.name || "")
+    var onActive = false
+    if (specialWsName && wsName === specialWsName) onActive = true
+    else if (activeWsName && wsName === activeWsName) onActive = true
+    else if (activeWsId !== null && ws.id === activeWsId) onActive = true
+    if (!onActive) continue
+    if (c.monitor !== undefined && mon.id !== undefined && c.monitor !== mon.id) continue
+
+    var lx = Math.max(0, (Number(c.at[0]) || 0) - monX)
+    var ly = Math.max(0, (Number(c.at[1]) || 0) - monY)
+    var rx = Math.min(monW, (Number(c.at[0]) || 0) + (Number(c.size[0]) || 0) - monX)
+    var ry = Math.min(monH, (Number(c.at[1]) || 0) + (Number(c.size[1]) || 0) - monY)
+    var rw = rx - lx
+    var rh = ry - ly
+    if (rw < 16 || rh < 16) continue
+
+    out.push({
+      x: Math.round(lx),
+      y: Math.round(ly),
+      width: Math.round(rw),
+      height: Math.round(rh),
+      floating: c.floating === true,
+      area: rw * rh,
+      title: sanitizePlainText(c.title || c.class || "", 60),
+      appClass: sanitizePlainText(c.class || "", 40)
+    })
+  }
+  // Floating windows win over tiled; smaller windows win over enclosing ones
+  out.sort(function(a, b) {
+    if (a.floating !== b.floating) return a.floating ? -1 : 1
+    return a.area - b.area
+  })
+  return out.slice(0, 40)
+}
+
+function hitTestWindow(windows, x, y) {
+  if (!Array.isArray(windows) || windows.length === 0) return null
+  var px = Number(x)
+  var py = Number(y)
+  if (!isFinite(px) || !isFinite(py)) return null
+  for (var i = 0; i < windows.length; i++) {
+    var w = windows[i]
+    if (px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height) {
+      return w
+    }
+  }
+  return null
+}
+
+// ------------------------------------------------------------------ OCR & session history
+
+function cleanOcrText(raw) {
+  if (raw === undefined || raw === null) return ""
+  var text = String(raw).replace(/\r\n/g, "\n").replace(/\f/g, "\n")
+  text = text.replace(/[\x00-\x08\x0b\x0e-\x1f\x7f]/g, "")
+  text = text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim()
+  if (text.length > MAX_OCR_LENGTH) text = text.slice(0, MAX_OCR_LENGTH)
+  return text
+}
+
+function sanitizeHistoryPath(filePath, historyDir) {
+  if (typeof filePath !== "string" || typeof historyDir !== "string") return ""
+  var base = historyDir.replace(/\/+$/, "")
+  if (!base || base.charAt(0) !== "/" || base.indexOf("..") !== -1) return ""
+  var p = filePath.trim()
+  if (!p || p.length > MAX_PATH_LENGTH || p.indexOf("\x00") !== -1 || p.indexOf("..") !== -1) return ""
+  if (p.indexOf(base + "/") !== 0) return ""
+  var rel = p.slice(base.length + 1)
+  if (!/^[A-Za-z0-9._-]+\.png$/.test(rel)) return ""
+  return p
+}
+
+function parseHistoryManifest(rawJson, historyDir) {
+  if (typeof rawJson !== "string" || !rawJson.trim() || rawJson.length > 65536) return []
+  var list = null
+  try {
+    list = JSON.parse(rawJson)
+  } catch (e) {
+    return []
+  }
+  if (!Array.isArray(list)) return []
+  var out = []
+  for (var i = 0; i < Math.min(list.length, MAX_HISTORY_ITEMS); i++) {
+    var it = list[i]
+    if (!it || typeof it !== "object") continue
+    var cleanPath = sanitizeHistoryPath(it.path, historyDir)
+    if (!cleanPath) continue
+    out.push({
+      id: sanitizePlainText(it.id || cleanPath, 64),
+      path: cleanPath,
+      width: Math.max(0, Math.round(Number(it.width) || 0)),
+      height: Math.max(0, Math.round(Number(it.height) || 0)),
+      timestamp: sanitizePlainText(it.timestamp || "", 24),
+      action: it.action === "save" ? "save" : "copy"
+    })
+  }
+  return out
+}
+
+function appendHistoryEntry(existing, entry, historyDir) {
+  var cleanPath = entry ? sanitizeHistoryPath(entry.path, historyDir) : ""
+  if (!cleanPath) return { entries: Array.isArray(existing) ? existing.slice(0, MAX_HISTORY_ITEMS) : [], evicted: [] }
+  var next = [{
+    id: sanitizePlainText(entry.id || basename(cleanPath), 64),
+    path: cleanPath,
+    width: Math.max(0, Math.round(Number(entry.width) || 0)),
+    height: Math.max(0, Math.round(Number(entry.height) || 0)),
+    timestamp: sanitizePlainText(entry.timestamp || "", 24),
+    action: entry.action === "save" ? "save" : "copy"
+  }]
+  if (Array.isArray(existing)) {
+    for (var i = 0; i < existing.length; i++) {
+      var cur = existing[i]
+      if (!cur || cur.path === cleanPath) continue
+      if (sanitizeHistoryPath(cur.path, historyDir)) next.push(cur)
+    }
+  }
+  var evicted = next.slice(MAX_HISTORY_ITEMS).map(function(e) { return e.path })
+  return { entries: next.slice(0, MAX_HISTORY_ITEMS), evicted: evicted }
 }
