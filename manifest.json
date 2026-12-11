@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "id": "io.github.yanntalhouarne.omarchy-snippet",
-  "name": "Snippet",
-  "version": "1.2.2",
+  "name": "SnipLens",
+  "version": "1.2.3",
   "author": "Yann Talhouarne",
   "license": "MIT",
   "description": "Freeze-screen screenshot & markup tool: region or window snap, arrows, blur redaction, OCR copy text, beautify frames, and recent snips history",
@@ -17,7 +17,7 @@
     "overlay": "SnippetOverlay.qml"
   },
   "barWidget": {
-    "displayName": "Snippet",
+    "displayName": "SnipLens",
     "description": "Capture regions or windows, annotate with arrows/blur/steps/text, copy text via OCR, and right-click to copy or save",
     "category": "Tools",
     "allowMultiple": false,

@@ -1,8 +1,8 @@
-# Omarchy Snippet
+# SnipLens
 
-A fast, native freeze-screen screenshot and markup plugin for `omarchy-shell`. Click the scissors icon in your bar (or trigger a Hyprland keybinding) to drag a region or **click any window to snap**, annotate with **arrows, boxes, highlighter, pixelate redaction, numbered steps, and text**, copy text via **OCR**, wrap in a **Beautify frame**, and **right-click to Copy, Save, or Save as…**.
+A fast, native freeze-screen screenshot and markup plugin for `omarchy-shell` *(formerly Omarchy Snippet)*. Click the scissors icon in your bar (or trigger a Hyprland keybinding) to drag a region or **click any window to snap**, annotate with **arrows, boxes, highlighter, pixelate redaction, numbered steps, and text**, copy text via **OCR**, wrap in a **Beautify frame**, and **right-click to Copy, Save, or Save as…**.
 
-![Omarchy Snippet preview](preview.png)
+![SnipLens preview](preview.png)
 
 ## Features
 
@@ -81,13 +81,13 @@ omarchy plugin enable io.github.yanntalhouarne.omarchy-snippet --section right
 
 ```conf
 # Instant region / click-to-snap window snip
-bindd = SUPER SHIFT, S, Snippet region, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet
+bindd = SUPER SHIFT, S, SnipLens region, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet
 
 # Fullscreen snip into preview
-bindd = SUPER SHIFT ALT, S, Snippet fullscreen, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"fullscreen"}'
+bindd = SUPER SHIFT ALT, S, SnipLens fullscreen, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"fullscreen"}'
 
 # 3-second delayed snip
-bindd = SUPER CTRL, S, Snippet delayed, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"region","delay":3}'
+bindd = SUPER CTRL, S, SnipLens delayed, exec, omarchy-shell shell summon io.github.yanntalhouarne.omarchy-snippet '{"mode":"region","delay":3}'
 ```
 
 ## Configuration

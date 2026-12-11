@@ -1,6 +1,6 @@
 {
-  "widget.tooltip": "Snippet — click to snip, right-click for modes, history & options",
-  "menu.title": "Snippet",
+  "widget.tooltip": "SnipLens — click to snip, right-click for modes, history & options",
+  "menu.title": "SnipLens",
   "menu.captureSection": "Capture",
   "menu.region": "Region snip",
   "menu.window": "Window snip (click to snap)",
@@ -36,7 +36,7 @@
   },
   "countdown.cancel": "Cancel",
 
-  "preview.title": "Snippet",
+  "preview.title": "SnipLens",
   "preview.new": "New",
   "preview.newTooltip": "Start a new region snip (N)",
   "preview.recrop": "Crop",
@@ -141,7 +141,7 @@
   "status.saved": "Saved %1",
   "status.defaultFolderUpdated": "Default folder set to %1",
 
-  "notify.appName": "Snippet",
+  "notify.appName": "SnipLens",
   "notify.copiedTitle": "Snippet copied",
   "notify.copiedBody": "Copied %1 × %2 px image to clipboard.",
   "notify.ocrTitle": "Text copied (OCR)",
@@ -153,7 +153,7 @@
   "notify.savedBody": "Saved to %1",
   "notify.folderTitle": "Default folder updated",
   "notify.folderBody": "Snippets will now save to %1",
-  "notify.errorTitle": "Snippet failed",
+  "notify.errorTitle": "SnipLens failed",
 
   "draw.colorLabel": "Color",
   "draw.customColorTooltip": "Enter a custom #RRGGBB hex color",
